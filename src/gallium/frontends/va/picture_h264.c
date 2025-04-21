@@ -182,8 +182,17 @@ void vlVaHandleSliceParameterBufferH264(vlVaContext *context, vlVaBuffer *buf)
    context->desc.h264.num_ref_idx_l1_active_minus1 =
       h264->num_ref_idx_l1_active_minus1;
 
-   ASSERTED const size_t max_pipe_h264_slices = ARRAY_SIZE(context->desc.h264.slice_parameter.slice_data_offset);
+   const size_t max_pipe_h264_slices = ARRAY_SIZE(context->desc.h264.slice_parameter.slice_data_offset);
    assert(context->desc.h264.slice_count < max_pipe_h264_slices);
+   if (context->desc.h264.slice_count >= max_pipe_h264_slices) {
+      static bool warn_once = true;
+      if (warn_once) {
+         fprintf(stderr, "Warning: Number of slices (%d) provided exceed driver's max supported (%d), stop handling remaining slices.\n",
+            context->desc.h264.slice_count + 1, (int)max_pipe_h264_slices);
+         warn_once = false;
+      }
+      return;
+   }
 
    context->desc.h264.slice_parameter.slice_info_present = true;
    context->desc.h264.slice_parameter.slice_type[context->desc.h264.slice_count] = h264->slice_type;
