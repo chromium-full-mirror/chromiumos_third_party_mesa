@@ -395,6 +395,18 @@ void vlVaHandleSliceParameterBufferAV1(vlVaContext *context, vlVaBuffer *buf, un
                /* current slice index processing this VASliceParameterBufferAV1 */
                buffer_idx;
 
+      const size_t max_pipe_av1_slices = ARRAY_SIZE(context->desc.av1.slice_parameter.slice_data_offset);
+      assert(slice_index < max_pipe_av1_slices);
+      if (slice_index >= max_pipe_av1_slices) {
+         static bool warn_once = true;
+         if (warn_once) {
+            fprintf(stderr, "Warning: Number of slices (%d) provided exceed driver's max supported (%d), stop handling remaining slices.\n",
+               slice_index + 1, (int)max_pipe_av1_slices);
+            warn_once = false;
+         }
+         return;
+      }
+
       VASliceParameterBufferAV1 *av1 = &(((VASliceParameterBufferAV1*)buf->data)[buffer_idx]);
       context->desc.av1.slice_parameter.slice_data_size[slice_index] = av1->slice_data_size;
       context->desc.av1.slice_parameter.slice_data_offset[slice_index] = av1->slice_data_offset;
