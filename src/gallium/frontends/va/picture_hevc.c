@@ -229,6 +229,18 @@ void vlVaHandleSliceParameterBufferHEVC(vlVaContext *context, vlVaBuffer *buf)
 
    assert(buf->size >= sizeof(VASliceParameterBufferHEVC) && buf->num_elements == 1);
 
+   const size_t max_pipe_hevc_slices = ARRAY_SIZE(context->desc.h265.slice_parameter.slice_data_offset);
+   assert(context->desc.h265.slice_parameter.slice_count < max_pipe_hevc_slices);
+   if (context->desc.h265.slice_parameter.slice_count >= max_pipe_hevc_slices) {
+      static bool warn_once = true;
+      if (warn_once) {
+         fprintf(stderr, "Warning: Number of slices (%d) provided exceed driver's max supported (%d), stop handling remaining slices.\n",
+            context->desc.h265.slice_parameter.slice_count + 1, (int)max_pipe_hevc_slices);
+         warn_once = false;
+      }
+      return;
+   }
+
    switch(h265->LongSliceFlags.fields.slice_type) {
    /* Depending on slice_type, only update relevant reference */
    case 0: /* HEVC_SLICE_B */
@@ -243,9 +255,6 @@ void vlVaHandleSliceParameterBufferHEVC(vlVaContext *context, vlVaBuffer *buf)
       break;
    }
    context->desc.h265.UseRefPicList = true;
-
-   ASSERTED const size_t max_pipe_hevc_slices = ARRAY_SIZE(context->desc.h265.slice_parameter.slice_data_offset);
-   assert(context->desc.h265.slice_parameter.slice_count < max_pipe_hevc_slices);
 
    context->desc.h265.slice_parameter.slice_info_present = true;
    context->desc.h265.slice_parameter.slice_data_size[context->desc.h265.slice_parameter.slice_count] = h265->slice_data_size;
