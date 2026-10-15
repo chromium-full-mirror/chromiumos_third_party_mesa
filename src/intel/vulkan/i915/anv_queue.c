@@ -25,6 +25,7 @@
 #include "anv_private.h"
 
 #include "common/i915/intel_engine.h"
+#include "common/i915/intel_gem.h"
 #include "common/intel_gem.h"
 
 #include "i915/anv_device.h"
@@ -53,7 +54,7 @@ anv_i915_create_engine(struct anv_device *device,
          queue->exec_flags = I915_EXEC_BSD | I915_EXEC_BSD_RING1;
          break;
       default:
-         unreachable("Unsupported legacy engine");
+         UNREACHABLE("Unsupported legacy engine");
       }
    } else if (device->physical->has_vm_control) {
       assert(pCreateInfo->queueFamilyIndex < physical->queue.family_count);
@@ -63,6 +64,10 @@ anv_i915_create_engine(struct anv_device *device,
       engine_classes[0] = queue_family->engine_class;
       if (pCreateInfo->flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT)
          flags |= INTEL_GEM_CREATE_CONTEXT_EXT_PROTECTED_FLAG;
+
+      if (device->physical->instance->force_guc_low_latency &&
+          physical->info.supports_low_latency_hint)
+	      flags |= INTEL_GEM_CREATE_CONTEXT_EXT_LOW_LATENCY_FLAG;
 
       if (!intel_gem_create_context_engines(device->fd, flags,
                                             physical->engine_info,

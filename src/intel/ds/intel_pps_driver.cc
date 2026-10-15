@@ -16,8 +16,6 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#include "drm-uapi/i915_drm.h"
-
 #include "common/intel_gem.h"
 #include "dev/intel_device_info.h"
 #include "perf/intel_perf.h"
@@ -75,11 +73,29 @@ bool IntelDriver::init_perfcnt()
     */
    this->clock_id = intel_pps_clock_id(drm_device.gpu_num);
 
-   assert(!perf && "Intel perf should not be initialized at this point");
+   if (perf)
+      return true;
 
    perf = std::make_unique<IntelPerf>(drm_device.fd);
 
-   const char *metric_set_name = getenv("INTEL_PERFETTO_METRIC_SET");
+   if (perf->cfg->features_supported & INTEL_PERF_FEATURE_OA_BLOCKED_BY_POLICY) {
+      PPS_LOG_ERROR("OA metrics access blocked by system policy "
+                    "(gpu=%d, driver=%s): "
+                    "Check kernel paranoid settings or run as root.",
+                    drm_device.gpu_num,
+                    drm_device.name.c_str());
+      return false;
+   }
+
+   if (perf->cfg->n_queries == 0) {
+      PPS_LOG_ERROR("No OA queries available for this device "
+                    "(gpu=%d, driver=%s)",
+                    drm_device.gpu_num,
+                    drm_device.name.c_str());
+      return false;
+   }
+
+   const char *metric_set_name = os_get_option("INTEL_PERFETTO_METRIC_SET");
 
    struct intel_perf_query_info *default_query = nullptr;
    selected_query = nullptr;
@@ -117,6 +133,7 @@ bool IntelDriver::init_perfcnt()
       Counter counter_desc = {};
       counter_desc.id = counters.size();
       counter_desc.name = counter.symbol_name;
+      counter_desc.description = counter.desc;
       counter_desc.group = group.id;
       counter_desc.getter = [counter, this](
          const Counter &c, const Driver &dri) -> Counter::Value {
@@ -182,7 +199,13 @@ void IntelDriver::disable_perfcnt()
 /// @return True if the duration is at least close to the sampling period
 static bool close_enough(uint64_t duration, uint64_t sampling_period)
 {
-   return duration > sampling_period - 100000;
+   /* If the duration isn't greater than 67% of the request, we will use
+    * the next hw sampling period, which will be double the current duration.
+    * That value will fall somewhere between 100%-133%, guaranteeing a duration
+    * that falls closer to the requested sampling period overall, while scaling
+    * to accomodate relatively larger requested sample periods.
+    */
+   return duration > sampling_period * 0.67;
 }
 
 /// @brief Transforms the raw data received in from the driver into records
@@ -202,13 +225,13 @@ std::vector<PerfRecord> IntelDriver::parse_perf_records(const std::vector<uint8_
 
    while (iter < end) {
       // Iterate a record at a time
-      auto header = reinterpret_cast<const drm_i915_perf_record_header *>(iter);
+      auto header = reinterpret_cast<const intel_perf_record_header *>(iter);
 
-      if (header->type == DRM_I915_PERF_RECORD_SAMPLE) {
+      if (header->type == INTEL_PERF_RECORD_TYPE_SAMPLE) {
          // Report is next to the header
          const uint32_t *report = reinterpret_cast<const uint32_t *>(header + 1);
          uint64_t gpu_timestamp_ldw =
-            intel_perf_report_timestamp(selected_query, report);
+            intel_perf_report_timestamp(selected_query, &perf->devinfo, report);
 
          /* Our HW only provides us with the lower 32 bits of the 36bits
           * timestamp counter value. If we haven't captured the top bits yet,
@@ -253,17 +276,19 @@ void IntelDriver::read_data_from_metric_set()
 {
    assert(metric_buffer.size() >= 1024 && "Metric buffer should have space for reading");
 
-   ssize_t bytes_read = 0;
-   while ((bytes_read = perf->read_oa_stream(metric_buffer.data() + total_bytes_read,
-              metric_buffer.size() - total_bytes_read)) > 0 ||
-      errno == EINTR) {
+   do {
+      ssize_t bytes_read = perf->read_oa_stream(metric_buffer.data() + total_bytes_read,
+                                                metric_buffer.size() - total_bytes_read);
+      if (bytes_read <= 0)
+         break;
+
       total_bytes_read += std::max(ssize_t(0), bytes_read);
 
       // Increase size of the buffer for the next read
       if (metric_buffer.size() / 2 < total_bytes_read) {
          metric_buffer.resize(metric_buffer.size() * 2);
       }
-   }
+   } while (true);
 
    assert(total_bytes_read < metric_buffer.size() && "Buffer not big enough");
 }
@@ -304,8 +329,8 @@ uint64_t IntelDriver::gpu_next()
    }
 
    // Get first and second
-   auto record_a = reinterpret_cast<const drm_i915_perf_record_header *>(records[0].data.data());
-   auto record_b = reinterpret_cast<const drm_i915_perf_record_header *>(records[1].data.data());
+   auto record_a = reinterpret_cast<const intel_perf_record_header *>(records[0].data.data());
+   auto record_b = reinterpret_cast<const intel_perf_record_header *>(records[1].data.data());
 
    intel_perf_query_result_accumulate_fields(&perf->result,
                                              selected_query,

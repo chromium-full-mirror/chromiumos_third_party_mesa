@@ -38,6 +38,7 @@
 #include "util/u_cpu_detect.h"
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
+#include "util/u_resource.h"
 #include "util/u_threaded_context.h"
 #include "util/u_transfer.h"
 #include "util/u_transfer_helper.h"
@@ -139,7 +140,7 @@ crocus_target_to_isl_surf_dim(enum pipe_texture_target target)
    case PIPE_MAX_TEXTURE_TYPES:
       break;
    }
-   unreachable("invalid texture type");
+   UNREACHABLE("invalid texture type");
 }
 
 static isl_surf_usage_flags_t
@@ -228,7 +229,7 @@ crocus_resource_configure_main(const struct crocus_screen *screen,
        devinfo->ver < 6) {
       /* align row pitch to 4 so we can keep using BLT engine */
       row_pitch_B = util_format_get_stride(templ->format, templ->width0);
-      row_pitch_B = ALIGN(row_pitch_B, 4);
+      row_pitch_B = align(row_pitch_B, 4);
    }
 
    const struct isl_surf_init_info init_info = {
@@ -440,8 +441,7 @@ crocus_resource_configure_aux(struct crocus_screen *screen,
 
    const bool has_ccs =
       devinfo->ver >= 7 && !res->mod_info &&
-      isl_surf_get_ccs_surf(&screen->isl_dev, &res->surf, NULL,
-                            &res->aux.surf, 0);
+      isl_surf_get_ccs_surf(&screen->isl_dev, &res->surf, &res->aux.surf, 0);
 
    /* Having more than one type of compression is impossible */
    assert(has_ccs + has_mcs + has_hiz <= 1);
@@ -497,7 +497,7 @@ crocus_resource_configure_aux(struct crocus_screen *screen,
       *alloc_flags |= BO_ALLOC_ZEROED;
       break;
    default:
-      unreachable("non-crocus aux");
+      UNREACHABLE("non-crocus aux");
    }
 
    /* Create the aux_state for the auxiliary buffer. */
@@ -799,10 +799,10 @@ crocus_resource_from_handle(struct pipe_screen *pscreen,
                                                whandle->handle);
       break;
    default:
-      unreachable("invalid winsys handle type");
+      UNREACHABLE("invalid winsys handle type");
    }
    if (!res->bo)
-      return NULL;
+      goto fail;
 
    res->offset = whandle->offset;
    res->external_format = whandle->format;
@@ -840,15 +840,15 @@ crocus_resource_from_memobj(struct pipe_screen *pscreen,
                             struct pipe_memory_object *pmemobj,
                             uint64_t offset)
 {
+   /* Disable Depth, and combined Depth+Stencil for now. */
+   if (util_format_has_depth(util_format_description(templ->format)))
+      return NULL;
+
    struct crocus_screen *screen = (struct crocus_screen *)pscreen;
    struct crocus_memory_object *memobj = (struct crocus_memory_object *)pmemobj;
    struct crocus_resource *res = crocus_alloc_resource(pscreen, templ);
 
    if (!res)
-      return NULL;
-
-   /* Disable Depth, and combined Depth+Stencil for now. */
-   if (util_format_has_depth(util_format_description(templ->format)))
       return NULL;
 
    if (templ->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) {
@@ -913,7 +913,8 @@ crocus_resource_get_param(struct pipe_screen *pscreen,
                           uint64_t *value)
 {
    struct crocus_screen *screen = (struct crocus_screen *)pscreen;
-   struct crocus_resource *res = (struct crocus_resource *)resource;
+   struct crocus_resource *res =
+      (struct crocus_resource *)util_resource_at_index(resource, plane);
 
    /* Modifiers with compression are not supported. */
    assert(!res->mod_info ||
@@ -927,18 +928,14 @@ crocus_resource_get_param(struct pipe_screen *pscreen,
    crocus_resource_disable_aux_on_first_query(resource, handle_usage);
 
    switch (param) {
-   case PIPE_RESOURCE_PARAM_NPLANES: {
-      unsigned count = 0;
-      for (struct pipe_resource *cur = resource; cur; cur = cur->next)
-         count++;
-      *value = count;
+   case PIPE_RESOURCE_PARAM_NPLANES:
+      *value = util_resource_num(resource);
       return true;
-      }
    case PIPE_RESOURCE_PARAM_STRIDE:
       *value = res->surf.row_pitch_B;
       return true;
    case PIPE_RESOURCE_PARAM_OFFSET:
-      *value = 0;
+      *value = res->offset;
       return true;
    case PIPE_RESOURCE_PARAM_MODIFIER:
       *value = res->mod_info ? res->mod_info->modifier :
@@ -1440,7 +1437,7 @@ crocus_map_tiled_memcpy(struct crocus_transfer *map)
    struct crocus_resource *res = (struct crocus_resource *) xfer->resource;
    struct isl_surf *surf = &res->surf;
 
-   xfer->stride = ALIGN(surf->row_pitch_B, 16);
+   xfer->stride = align(surf->row_pitch_B, 16);
    xfer->layer_stride = xfer->stride * box->height;
 
    unsigned x1, x2, y1, y2;
@@ -1580,10 +1577,10 @@ crocus_transfer_map(struct pipe_context *ctx,
    else
       map = slab_zalloc(&ice->transfer_pool);
 
-   struct pipe_transfer *xfer = &map->base.b;
-
    if (!map)
       return NULL;
+
+   struct pipe_transfer *xfer = &map->base.b;
 
    map->dbg = &ice->dbg;
 
@@ -1897,7 +1894,7 @@ crocus_memobj_create_from_handle(struct pipe_screen *pscreen,
 
       break;
    default:
-      unreachable("invalid winsys handle type");
+      UNREACHABLE("invalid winsys handle type");
    }
 
    if (!bo) {

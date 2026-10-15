@@ -30,15 +30,29 @@
 
 #include "pipe/p_screen.h"
 #include "pipe/p_video_codec.h"
+#include "vl/vl_video_buffer.h"
 #include "vpelib/inc/vpelib.h"
-#include "radeon_video.h"
+#include "si_video.h"
 
 /* The buffer size of cmd_buf and emb_buf in bytes
  *
  * TODO: vpe-utils also use this value. Need to be reviewed further.
  */
-#define VPE_BUILD_BUFS_SIZE	 1000000
 #define VPE_FENCE_TIMEOUT_NS 1000000000
+
+/* VPE 1st generation only support 1 input stram */
+#define VPE_STREAM_MAX_NUM   1
+
+#define VPE_BUFFERS_NUM      6
+#define VPE_EMBBUF_SIZE      50000
+#define VPE_LUT_DIM          17
+
+#define VPE_MAX_GEOMETRIC_DOWNSCALE 4.f
+
+struct vpe_scaling_lanczos_info {
+    float scaling_ratios[2];
+    struct vpe_scaling_filter_coeffs filterCoeffs;
+};
 
 /* For Hooking VPE as a decoder instance */
 struct vpe_video_processor {
@@ -48,10 +62,9 @@ struct vpe_video_processor {
     struct radeon_winsys *ws;
     struct radeon_cmdbuf cs;
 
-    struct rvid_buffer cmd_buffer;
-    struct rvid_buffer emb_buffer;
-
-    struct pipe_fence_handle *process_fence;
+    uint8_t bufs_num;
+    uint8_t cur_buf;
+    struct si_resource **emb_buffers;
 
     /* VPE HW version */
     uint8_t ver_major;
@@ -64,8 +77,23 @@ struct vpe_video_processor {
 
     uint8_t log_level;
 
-    struct pipe_surface **src_surfaces;
-    struct pipe_surface **dst_surfaces;
+    struct pipe_surface src_surfaces[VL_MAX_SURFACES];
+    struct pipe_surface dst_surfaces[VL_MAX_SURFACES];
+    struct pipe_video_buffer *src_buffer;
+    struct pipe_video_buffer *dst_buffer;
+
+    /* For HDR content display */
+    void *gm_handle;
+    uint16_t *lut_data;
+
+    /* For Geometric scaling */
+    float scaling_ratios[2];
+    float *geometric_scaling_ratios;
+    uint8_t geometric_passes;
+    struct pipe_video_buffer *geometric_buf[2];
+
+    /* For Lanczos Coeff */
+    struct vpe_scaling_lanczos_info *lanczos_info;
 };
 
 struct pipe_video_codec*

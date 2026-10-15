@@ -42,14 +42,18 @@ static void
 agx_stream_output_target_destroy(struct pipe_context *pctx,
                                  struct pipe_stream_output_target *target)
 {
-   pipe_resource_reference(&target->buffer, NULL);
+   struct agx_streamout_target *tgt = agx_so_target(target);
+
+   pipe_resource_reference(&tgt->base.buffer, NULL);
+   pipe_resource_reference(&tgt->offset, NULL);
    ralloc_free(target);
 }
 
 static void
 agx_set_stream_output_targets(struct pipe_context *pctx, unsigned num_targets,
                               struct pipe_stream_output_target **targets,
-                              const unsigned *offsets)
+                              const unsigned *offsets,
+                              enum mesa_prim output_prim)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_streamout *so = &ctx->streamout;
@@ -108,10 +112,11 @@ agx_batch_get_so_address(struct agx_batch *batch, unsigned buffer,
 
    /* Otherwise, write the target */
    struct agx_resource *rsrc = agx_resource(target->buffer);
-   agx_batch_writes(batch, rsrc, 0);
+   agx_batch_writes_range(batch, rsrc, target->buffer_offset,
+                          target->buffer_size);
 
    *size = target->buffer_size;
-   return rsrc->bo->ptr.gpu + target->buffer_offset;
+   return agx_map_gpu(rsrc) + target->buffer_offset;
 }
 
 void
@@ -124,12 +129,10 @@ agx_draw_vbo_from_xfb(struct pipe_context *pctx,
    struct agx_streamout_target *so =
       agx_so_target(indirect->count_from_stream_output);
 
-   unsigned offset_B;
+   unsigned offset_B = 0;
    pipe_buffer_read(pctx, so->offset, 0, 4, &offset_B);
 
    unsigned count = offset_B / so->stride;
-
-   /* XXX: Probably need to divide here */
 
    struct pipe_draw_start_count_bias draw = {
       .start = 0,
@@ -164,11 +167,11 @@ agx_primitives_update_direct(struct agx_context *ctx,
                              const struct pipe_draw_start_count_bias *draw)
 {
    assert(ctx->active_queries && ctx->prims_generated[0] && "precondition");
-   assert(!ctx->stage[PIPE_SHADER_GEOMETRY].shader &&
+   assert(!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
           "Geometry shaders use their own counting");
 
-   ctx->prims_generated[0]->value +=
-      xfb_prims_for_vertices(info->mode, draw->count);
+   agx_query_increment_cpu(ctx, ctx->prims_generated[0],
+                           xfb_prims_for_vertices(info->mode, draw->count));
 }
 
 void

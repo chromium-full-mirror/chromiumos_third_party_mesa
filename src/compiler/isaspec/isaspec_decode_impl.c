@@ -176,37 +176,6 @@ struct decode_state {
 	char *errors[4];
 };
 
-void
-isa_print(struct isa_print_state *state, const char *fmt, ...)
-{
-	char *buffer;
-	va_list args;
-	int ret;
-
-	va_start(args, fmt);
-	ret = vasprintf(&buffer, fmt, args);
-	va_end(args);
-
-	if (ret != -1) {
-		const size_t len = strlen(buffer);
-
-		for (size_t i = 0; i < len; i++) {
-			const char c = buffer[i];
-
-			fputc(c, state->out);
-			state->line_column++;
-
-			if (c == '\n') {
-				state->line_column = 0;
-			}
-		}
-
-		free(buffer);
-
-		return;
-	}
-}
-
 static void display(struct decode_scope *scope);
 static void decode_error(struct decode_state *state, const char *fmt, ...) _util_printf_format(2,3);
 
@@ -544,20 +513,20 @@ resolve_field(struct decode_scope *scope, const char *field_name, size_t field_n
 }
 
 /* This is also used from generated expr functions */
-uint64_t
+static uint64_t
 isa_decode_field(struct decode_scope *scope, const char *field_name)
 {
 	bitmask_t val;
 	const struct isa_field *field = resolve_field(scope, field_name, strlen(field_name), &val);
 	if (!field) {
-		decode_error(scope->state, "no field '%s'", field_name);
+		decode_error(scope->state, "no field '%s' in '%s'", field_name, scope->bitset->name);
 		return 0;
 	}
 
 	return bitmask_to_uint64_t(val);
 }
 
-uint32_t
+static uint32_t
 isa_get_gpu_id(struct decode_scope *scope)
 {
 	return scope->state->options->gpu_id;
@@ -669,14 +638,23 @@ display_field(struct decode_scope *scope, const char *field_name)
 			isa_print(print, "+%"PRIu64, val);
 		}
 		break;
-	case TYPE_FLOAT:
+	case TYPE_FLOAT: {
+		float f;
+		const char *fmt;
 		if (width == 16) {
-			isa_print(print, "%f", _mesa_half_to_float(val));
+			f = _mesa_half_to_float(val);
+			fmt = "%.5g";
 		} else {
 			assert(width == 32);
-			isa_print(print, "%f", uif(val));
+			f = uif(val);
+			fmt = "%.9g";
 		}
+		if (f == truncf(f) && isfinite(f))
+			isa_print(print, "%.1f", f);
+		else
+			isa_print(print, fmt, f);
 		break;
+	}
 	case TYPE_BOOL:
 		if (field->display) {
 			if (val) {
@@ -933,7 +911,7 @@ decode_bitset(void *out, struct decode_scope *scope)
 	}
 }
 
-void
+static void
 isa_decode_bitset(void *out, const struct isa_bitset **bitsets, struct decode_scope *scope, bitmask_t val)
 {
 	struct decode_state *state = scope->state;
@@ -981,7 +959,7 @@ cmp_entrypoints(const void *_a, const void *_b)
 	return (int)a->offset - (int)b->offset;
 }
 
-void
+static void
 isa_disasm(void *bin, int sz, FILE *out, const struct isa_decode_options *options)
 {
 	const struct isa_decode_options default_options = {
@@ -998,10 +976,8 @@ isa_disasm(void *bin, int sz, FILE *out, const struct isa_decode_options *option
 	state->num_instr = sz / (BITMASK_WORDS * sizeof(BITSET_WORD));
 
 	if (state->options->branch_labels) {
-		state->branch_targets = rzalloc_size(state,
-				sizeof(BITSET_WORD) * BITSET_WORDS(state->num_instr));
-		state->call_targets = rzalloc_size(state,
-				sizeof(BITSET_WORD) * BITSET_WORDS(state->num_instr));
+		state->branch_targets = BITSET_RZALLOC(state, state->num_instr);
+		state->call_targets = BITSET_RZALLOC(state, state->num_instr);
 
 		/* Do a pre-pass to find all the branch targets: */
 		state->print.out = fopen("/dev/null", "w");
@@ -1035,7 +1011,7 @@ isa_disasm(void *bin, int sz, FILE *out, const struct isa_decode_options *option
 	ralloc_free(state);
 }
 
-bool
+static bool
 isa_decode(void *out, void *bin, const struct isa_decode_options *options)
 {
 	struct decode_state *state = rzalloc_size(NULL, sizeof(*state));

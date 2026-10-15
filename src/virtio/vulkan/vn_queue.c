@@ -10,7 +10,6 @@
 
 #include "vn_queue.h"
 
-#include "util/libsync.h"
 #include "venus-protocol/vn_protocol_driver_event.h"
 #include "venus-protocol/vn_protocol_driver_fence.h"
 #include "venus-protocol/vn_protocol_driver_queue.h"
@@ -19,7 +18,8 @@
 
 #include "vn_command_buffer.h"
 #include "vn_device.h"
-#include "vn_device_memory.h"
+#include "vn_feedback.h"
+#include "vn_instance.h"
 #include "vn_physical_device.h"
 #include "vn_query_pool.h"
 #include "vn_renderer.h"
@@ -27,8 +27,11 @@
 
 /* queue commands */
 
-static bool
-vn_semaphore_wait_external(struct vn_device *dev, struct vn_semaphore *sem);
+struct vn_submit_info_pnext_fix {
+   VkDeviceGroupSubmitInfo group;
+   VkProtectedSubmitInfo protected;
+   VkTimelineSemaphoreSubmitInfo timeline;
+};
 
 struct vn_queue_submission {
    VkStructureType batch_type;
@@ -37,33 +40,32 @@ struct vn_queue_submission {
    union {
       const void *batches;
       const VkSubmitInfo *submit_batches;
-      const VkSubmitInfo2 *submit_batches2;
+      const VkSubmitInfo2 *submit2_batches;
       const VkBindSparseInfo *sparse_batches;
    };
    VkFence fence_handle;
 
-   bool has_feedback_fence;
-   bool has_feedback_query;
-   bool has_feedback_semaphore;
-   const struct vn_device_memory *wsi_mem;
-   uint32_t feedback_cmd_buffer_count;
+   uint32_t cmd_count;
+   uint32_t feedback_types;
+   uint32_t pnext_count;
+   uint32_t dev_mask_count;
+   bool has_zink_sync_batch;
    struct vn_sync_payload_external external_payload;
-   struct vn_command_buffer *recycle_query_feedback_cmd;
 
    /* Temporary storage allocation for submission
-    * A single alloc for storage is performed and the offsets inside
-    * storage are set as below:
+    *
+    * A single alloc for storage is performed and the offsets inside storage
+    * are set as below:
+    *
     * batches
-    *  - copy of SubmitInfos
-    *  - an extra SubmitInfo for appending fence feedback
+    *  - non-empty submission: copy of original batches
+    *  - empty submission: a single batch for fence feedback (ffb)
     * cmds
-    *  - copy of cmd buffers for any batch with sem feedback with
-    *    additional cmd buffers for each signal semaphore that uses
-    *    feedback
-    *  - an extra cmd buffer info for recording and appending defered
-    *    query feedback
-    *  - an extra cmd buffer info for appending fence feedback
-    *    when using SubmitInfo2
+    *  - for each batch:
+    *    - copy of original batch cmds
+    *    - a single cmd for query feedback (qfb)
+    *    - one cmd for each signal semaphore that has feedback (sfb)
+    *    - if last batch, a single cmd for ffb
     */
    struct {
       void *storage;
@@ -71,10 +73,17 @@ struct vn_queue_submission {
       union {
          void *batches;
          VkSubmitInfo *submit_batches;
-         VkSubmitInfo2 *submit_batches2;
+         VkSubmitInfo2 *submit2_batches;
       };
 
-      void *cmds;
+      union {
+         void *cmds;
+         VkCommandBuffer *cmd_handles;
+         VkCommandBufferSubmitInfo *cmd_infos;
+      };
+
+      struct vn_submit_info_pnext_fix *pnexts;
+      uint32_t *dev_masks;
    } temp;
 };
 
@@ -86,11 +95,11 @@ vn_get_wait_semaphore_count(struct vn_queue_submission *submit,
    case VK_STRUCTURE_TYPE_SUBMIT_INFO:
       return submit->submit_batches[batch_index].waitSemaphoreCount;
    case VK_STRUCTURE_TYPE_SUBMIT_INFO_2:
-      return submit->submit_batches2[batch_index].waitSemaphoreInfoCount;
+      return submit->submit2_batches[batch_index].waitSemaphoreInfoCount;
    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO:
       return submit->sparse_batches[batch_index].waitSemaphoreCount;
    default:
-      unreachable("unexpected batch type");
+      UNREACHABLE("unexpected batch type");
    }
 }
 
@@ -102,11 +111,11 @@ vn_get_signal_semaphore_count(struct vn_queue_submission *submit,
    case VK_STRUCTURE_TYPE_SUBMIT_INFO:
       return submit->submit_batches[batch_index].signalSemaphoreCount;
    case VK_STRUCTURE_TYPE_SUBMIT_INFO_2:
-      return submit->submit_batches2[batch_index].signalSemaphoreInfoCount;
+      return submit->submit2_batches[batch_index].signalSemaphoreInfoCount;
    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO:
       return submit->sparse_batches[batch_index].signalSemaphoreCount;
    default:
-      unreachable("unexpected batch type");
+      UNREACHABLE("unexpected batch type");
    }
 }
 
@@ -120,14 +129,14 @@ vn_get_wait_semaphore(struct vn_queue_submission *submit,
       return submit->submit_batches[batch_index]
          .pWaitSemaphores[semaphore_index];
    case VK_STRUCTURE_TYPE_SUBMIT_INFO_2:
-      return submit->submit_batches2[batch_index]
+      return submit->submit2_batches[batch_index]
          .pWaitSemaphoreInfos[semaphore_index]
          .semaphore;
    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO:
       return submit->sparse_batches[batch_index]
          .pWaitSemaphores[semaphore_index];
    default:
-      unreachable("unexpected batch type");
+      UNREACHABLE("unexpected batch type");
    }
 }
 
@@ -141,82 +150,238 @@ vn_get_signal_semaphore(struct vn_queue_submission *submit,
       return submit->submit_batches[batch_index]
          .pSignalSemaphores[semaphore_index];
    case VK_STRUCTURE_TYPE_SUBMIT_INFO_2:
-      return submit->submit_batches2[batch_index]
+      return submit->submit2_batches[batch_index]
          .pSignalSemaphoreInfos[semaphore_index]
          .semaphore;
    case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO:
       return submit->sparse_batches[batch_index]
          .pSignalSemaphores[semaphore_index];
    default:
-      unreachable("unexpected batch type");
+      UNREACHABLE("unexpected batch type");
    }
+}
+
+static inline size_t
+vn_get_batch_size(struct vn_queue_submission *submit)
+{
+   assert((submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) ||
+          (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2));
+   return submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
+             ? sizeof(VkSubmitInfo)
+             : sizeof(VkSubmitInfo2);
+}
+
+static inline size_t
+vn_get_cmd_size(struct vn_queue_submission *submit)
+{
+   assert((submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) ||
+          (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2));
+   return submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
+             ? sizeof(VkCommandBuffer)
+             : sizeof(VkCommandBufferSubmitInfo);
 }
 
 static inline uint32_t
-vn_get_cmd_buffer_count(struct vn_queue_submission *submit,
-                        uint32_t batch_index)
+vn_get_cmd_count(struct vn_queue_submission *submit, uint32_t batch_index)
 {
-   switch (submit->batch_type) {
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO:
-      return submit->submit_batches[batch_index].commandBufferCount;
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO_2:
-      return submit->submit_batches2[batch_index].commandBufferInfoCount;
-   case VK_STRUCTURE_TYPE_BIND_SPARSE_INFO:
-      return submit->sparse_batches[batch_index].bufferBindCount;
-   default:
-      unreachable("unexpected batch type");
-   }
+   assert((submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) ||
+          (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2));
+   return submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
+             ? submit->submit_batches[batch_index].commandBufferCount
+             : submit->submit2_batches[batch_index].commandBufferInfoCount;
 }
 
 static inline const void *
-vn_get_cmd_buffer_ptr(struct vn_queue_submission *submit,
-                      uint32_t batch_index)
+vn_get_cmds(struct vn_queue_submission *submit, uint32_t batch_index)
 {
    assert((submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) ||
           (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2));
-
    return submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
              ? (const void *)submit->submit_batches[batch_index]
                   .pCommandBuffers
-             : (const void *)submit->submit_batches2[batch_index]
+             : (const void *)submit->submit2_batches[batch_index]
                   .pCommandBufferInfos;
 }
 
-static inline const VkCommandBuffer
-vn_get_cmd_handle(struct vn_queue_submission *submit,
-                  uint32_t batch_index,
-                  uint32_t cmd_index)
+static inline struct vn_command_buffer *
+vn_get_cmd(struct vn_queue_submission *submit,
+           uint32_t batch_index,
+           uint32_t cmd_index)
 {
    assert((submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) ||
           (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2));
+   return vn_command_buffer_from_handle(
+      submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
+         ? submit->submit_batches[batch_index].pCommandBuffers[cmd_index]
+         : submit->submit2_batches[batch_index]
+              .pCommandBufferInfos[cmd_index]
+              .commandBuffer);
+}
 
-   return submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
-             ? submit->submit_batches[batch_index].pCommandBuffers[cmd_index]
-             : submit->submit_batches2[batch_index]
-                  .pCommandBufferInfos[cmd_index]
-                  .commandBuffer;
+static inline void
+vn_set_temp_cmd(struct vn_queue_submission *submit,
+                uint32_t cmd_index,
+                VkCommandBuffer cmd_handle)
+{
+   assert((submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) ||
+          (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2));
+   if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
+      submit->temp.cmd_infos[cmd_index] = (VkCommandBufferSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+         .commandBuffer = cmd_handle,
+      };
+   } else {
+      submit->temp.cmd_handles[cmd_index] = cmd_handle;
+   }
 }
 
 static uint64_t
 vn_get_signal_semaphore_counter(struct vn_queue_submission *submit,
                                 uint32_t batch_index,
-                                uint32_t semaphore_index)
+                                uint32_t sem_index)
 {
    switch (submit->batch_type) {
    case VK_STRUCTURE_TYPE_SUBMIT_INFO: {
-      const struct VkTimelineSemaphoreSubmitInfo *timeline_semaphore_info =
+      const struct VkTimelineSemaphoreSubmitInfo *timeline_sem_info =
          vk_find_struct_const(submit->submit_batches[batch_index].pNext,
                               TIMELINE_SEMAPHORE_SUBMIT_INFO);
-      return timeline_semaphore_info->pSignalSemaphoreValues[semaphore_index];
+      return timeline_sem_info->pSignalSemaphoreValues[sem_index];
    }
    case VK_STRUCTURE_TYPE_SUBMIT_INFO_2:
-      return submit->submit_batches2[batch_index]
-         .pSignalSemaphoreInfos[semaphore_index]
+      return submit->submit2_batches[batch_index]
+         .pSignalSemaphoreInfos[sem_index]
          .value;
    default:
-      unreachable("unexpected batch type");
+      UNREACHABLE("unexpected batch type");
    }
 }
+
+static bool
+vn_has_zink_sync_batch(struct vn_queue_submission *submit)
+{
+   struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+   struct vn_instance *instance = dev->instance;
+   const uint32_t last_batch_index = submit->batch_count - 1;
+
+   if (!instance->engine_is_zink)
+      return false;
+
+   if (!submit->batch_count || !last_batch_index ||
+       vn_get_cmd_count(submit, last_batch_index))
+      return false;
+
+   if (vn_get_wait_semaphore_count(submit, last_batch_index))
+      return false;
+
+   const uint32_t signal_count =
+      vn_get_signal_semaphore_count(submit, last_batch_index);
+   for (uint32_t i = 0; i < signal_count; i++) {
+      struct vn_semaphore *sem = vn_semaphore_from_handle(
+         vn_get_signal_semaphore(submit, last_batch_index, i));
+      if (sem->feedback.slot) {
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+vn_fix_batch_cmd_count_for_zink_sync(struct vn_queue_submission *submit,
+                                     uint32_t batch_index,
+                                     uint32_t new_cmd_count)
+{
+   /* If the last batch is a zink sync batch which is empty but contains
+    * feedback, append the feedback to the previous batch instead so that
+    * the last batch remains empty for perf.
+    */
+   if (batch_index == submit->batch_count - 1 &&
+       submit->has_zink_sync_batch) {
+      if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
+         VkSubmitInfo2 *batch =
+            &submit->temp.submit2_batches[batch_index - 1];
+         assert(batch->pCommandBufferInfos);
+         batch->commandBufferInfoCount += new_cmd_count;
+      } else {
+         VkSubmitInfo *batch = &submit->temp.submit_batches[batch_index - 1];
+         assert(batch->pCommandBuffers);
+         batch->commandBufferCount += new_cmd_count;
+      }
+      return true;
+   }
+   return false;
+}
+
+static void
+vn_fix_device_group_cmd_count(struct vn_queue_submission *submit,
+                              uint32_t batch_index)
+{
+   struct vk_queue *queue_vk = vk_queue_from_handle(submit->queue_handle);
+   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+   const VkSubmitInfo *src_batch = &submit->submit_batches[batch_index];
+   struct vn_submit_info_pnext_fix *pnext_fix = submit->temp.pnexts;
+   VkBaseOutStructure *dst =
+      (void *)&submit->temp.submit_batches[batch_index];
+   uint32_t new_cmd_count =
+      submit->temp.submit_batches[batch_index].commandBufferCount;
+
+   vk_foreach_struct_const(src, src_batch->pNext) {
+      void *pnext = NULL;
+      switch (src->sType) {
+      case VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO: {
+         uint32_t orig_cmd_count = 0;
+
+         memcpy(&pnext_fix->group, src, sizeof(pnext_fix->group));
+
+         VkDeviceGroupSubmitInfo *src_device_group =
+            (VkDeviceGroupSubmitInfo *)src;
+         if (src_device_group->commandBufferCount) {
+            orig_cmd_count = src_device_group->commandBufferCount;
+            memcpy(submit->temp.dev_masks,
+                   src_device_group->pCommandBufferDeviceMasks,
+                   sizeof(uint32_t) * orig_cmd_count);
+         }
+
+         /* Set the group device mask. Unlike sync2, zero means skip. */
+         for (uint32_t i = orig_cmd_count; i < new_cmd_count; i++) {
+            submit->temp.dev_masks[i] = dev->device_mask;
+         }
+
+         pnext_fix->group.commandBufferCount = new_cmd_count;
+         pnext_fix->group.pCommandBufferDeviceMasks = submit->temp.dev_masks;
+         pnext = &pnext_fix->group;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO:
+         memcpy(&pnext_fix->protected, src, sizeof(pnext_fix->protected));
+         pnext = &pnext_fix->protected;
+         break;
+      case VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO:
+         memcpy(&pnext_fix->timeline, src, sizeof(pnext_fix->timeline));
+         pnext = &pnext_fix->timeline;
+         break;
+      default:
+         /* The following structs are not supported by venus so are not
+          * handled here. VkAmigoProfilingSubmitInfoSEC,
+          * VkD3D12FenceSubmitInfoKHR, VkFrameBoundaryEXT,
+          * VkLatencySubmissionPresentIdNV, VkPerformanceQuerySubmitInfoKHR,
+          * VkWin32KeyedMutexAcquireReleaseInfoKHR,
+          * VkWin32KeyedMutexAcquireReleaseInfoNV
+          */
+         break;
+      }
+
+      if (pnext) {
+         dst->pNext = pnext;
+         dst = pnext;
+      }
+   }
+   submit->temp.pnexts++;
+   submit->temp.dev_masks += new_cmd_count;
+}
+
+static bool
+vn_semaphore_wait_external(struct vn_device *dev, struct vn_semaphore *sem);
 
 static VkResult
 vn_queue_submission_fix_batch_semaphores(struct vn_queue_submission *submit,
@@ -226,8 +391,8 @@ vn_queue_submission_fix_batch_semaphores(struct vn_queue_submission *submit,
    VkDevice dev_handle = vk_device_to_handle(queue_vk->base.device);
    struct vn_device *dev = vn_device_from_handle(dev_handle);
 
-   uint32_t wait_count = vn_get_wait_semaphore_count(submit, batch_index);
-
+   const uint32_t wait_count =
+      vn_get_wait_semaphore_count(submit, batch_index);
    for (uint32_t i = 0; i < wait_count; i++) {
       VkSemaphore sem_handle = vn_get_wait_semaphore(submit, batch_index, i);
       struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
@@ -257,40 +422,83 @@ static void
 vn_queue_submission_count_batch_feedback(struct vn_queue_submission *submit,
                                          uint32_t batch_index)
 {
-   uint32_t signal_count = vn_get_signal_semaphore_count(submit, batch_index);
+   struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
+   const uint32_t signal_count =
+      vn_get_signal_semaphore_count(submit, batch_index);
+   uint32_t extra_cmd_count = 0;
+   uint32_t feedback_types = 0;
 
-   bool batch_has_feedback_sem = false;
    for (uint32_t i = 0; i < signal_count; i++) {
       struct vn_semaphore *sem = vn_semaphore_from_handle(
          vn_get_signal_semaphore(submit, batch_index, i));
       if (sem->feedback.slot) {
-         batch_has_feedback_sem = true;
-         submit->feedback_cmd_buffer_count++;
+         if (queue->can_feedback) {
+            feedback_types |= VN_FEEDBACK_TYPE_SEMAPHORE;
+            extra_cmd_count++;
+         } else {
+            const uint64_t counter =
+               vn_get_signal_semaphore_counter(submit, batch_index, i);
+            simple_mtx_lock(&sem->feedback.counter_mtx);
+            sem->feedback.suspended_counter = counter;
+            sem->feedback.pollable = false;
+            simple_mtx_unlock(&sem->feedback.counter_mtx);
+         }
       }
    }
-
-   bool batch_has_feedback_query = false;
 
    if (submit->batch_type != VK_STRUCTURE_TYPE_BIND_SPARSE_INFO) {
-      uint32_t cmd_count = vn_get_cmd_buffer_count(submit, batch_index);
+      const uint32_t cmd_count = vn_get_cmd_count(submit, batch_index);
       for (uint32_t i = 0; i < cmd_count; i++) {
-         struct vn_command_buffer *cmd = vn_command_buffer_from_handle(
-            vn_get_cmd_handle(submit, batch_index, i));
-         if (!list_is_empty(&cmd->builder.query_batches))
-            batch_has_feedback_query = true;
+         struct vn_command_buffer *cmd = vn_get_cmd(submit, batch_index, i);
+         if (!list_is_empty(&cmd->builder.query_records))
+            feedback_types |= VN_FEEDBACK_TYPE_QUERY;
+
+         /* If a cmd that was submitted previously and already has a feedback
+          * cmd linked, as long as
+          * VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT was not set we can
+          * assume it has completed execution and is no longer in the pending
+          * state so its safe to recycle the old feedback command.
+          */
+         if (cmd->linked_qfb_cmd) {
+            assert(!cmd->builder.is_simultaneous);
+
+            vn_query_feedback_cmd_free(cmd->linked_qfb_cmd);
+            cmd->linked_qfb_cmd = NULL;
+         }
+      }
+      if (feedback_types & VN_FEEDBACK_TYPE_QUERY)
+         extra_cmd_count++;
+
+      if (submit->feedback_types & VN_FEEDBACK_TYPE_FENCE &&
+          batch_index == submit->batch_count - 1) {
+         feedback_types |= VN_FEEDBACK_TYPE_FENCE;
+         extra_cmd_count++;
+      }
+
+      /* Space to copy the original cmds to append feedback to it.
+       * If the last batch is a zink sync batch which is an empty batch with
+       * sem  feedback, feedback will be appended to the second to last batch
+       * so also need to copy the second to last batch's original cmds even
+       * if it doesn't have feedback itself.
+       */
+      if (feedback_types || (batch_index == submit->batch_count - 2 &&
+                             submit->has_zink_sync_batch)) {
+         extra_cmd_count += cmd_count;
       }
    }
 
-   if (batch_has_feedback_query)
-      submit->feedback_cmd_buffer_count++;
-
-   if (batch_has_feedback_sem || batch_has_feedback_query) {
-      submit->feedback_cmd_buffer_count +=
-         vn_get_cmd_buffer_count(submit, batch_index);
+   if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO &&
+       extra_cmd_count) {
+      const VkDeviceGroupSubmitInfo *device_group = vk_find_struct_const(
+         submit->submit_batches[batch_index].pNext, DEVICE_GROUP_SUBMIT_INFO);
+      if (device_group) {
+         submit->pnext_count++;
+         submit->dev_mask_count += extra_cmd_count;
+      }
    }
 
-   submit->has_feedback_query |= batch_has_feedback_query;
-   submit->has_feedback_semaphore |= batch_has_feedback_sem;
+   submit->feedback_types |= feedback_types;
+   submit->cmd_count += extra_cmd_count;
 }
 
 static VkResult
@@ -298,22 +506,19 @@ vn_queue_submission_prepare(struct vn_queue_submission *submit)
 {
    struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
    struct vn_fence *fence = vn_fence_from_handle(submit->fence_handle);
-   const bool has_external_fence = fence && fence->is_external;
+
+   assert(!fence || !fence->is_external || !fence->feedback.slot);
+   if (fence && fence->feedback.slot) {
+      if (queue->can_feedback)
+         submit->feedback_types |= VN_FEEDBACK_TYPE_FENCE;
+      else
+         fence->feedback.pollable = false;
+   }
+
+   if (submit->batch_type != VK_STRUCTURE_TYPE_BIND_SPARSE_INFO)
+      submit->has_zink_sync_batch = vn_has_zink_sync_batch(submit);
 
    submit->external_payload.ring_idx = queue->ring_idx;
-   submit->has_feedback_fence = fence && fence->feedback.slot;
-   assert(!has_external_fence || !submit->has_feedback_fence);
-
-   submit->wsi_mem = NULL;
-   if (submit->batch_count == 1 &&
-       submit->batch_type != VK_STRUCTURE_TYPE_BIND_SPARSE_INFO) {
-      const struct wsi_memory_signal_submit_info *info = vk_find_struct_const(
-         submit->submit_batches[0].pNext, WSI_MEMORY_SIGNAL_SUBMIT_INFO_MESA);
-      if (info) {
-         submit->wsi_mem = vn_device_memory_from_handle(info->memory);
-         assert(!submit->wsi_mem->base_memory && submit->wsi_mem->base_bo);
-      }
-   }
 
    for (uint32_t i = 0; i < submit->batch_count; i++) {
       VkResult result = vn_queue_submission_fix_batch_semaphores(submit, i);
@@ -330,654 +535,426 @@ static VkResult
 vn_queue_submission_alloc_storage(struct vn_queue_submission *submit)
 {
    struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
-   const VkAllocationCallbacks *alloc = &queue->base.base.base.device->alloc;
-   size_t batch_size = 0;
-   size_t cmd_size = 0;
-   size_t alloc_size = 0;
-   size_t cmd_offset = 0;
 
-   if (!submit->has_feedback_fence && !submit->has_feedback_semaphore &&
-       !submit->has_feedback_query)
+   if (!submit->feedback_types)
       return VK_SUCCESS;
 
-   switch (submit->batch_type) {
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO:
-      batch_size = sizeof(VkSubmitInfo);
-      cmd_size = sizeof(VkCommandBuffer);
-      break;
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO_2:
-      batch_size = sizeof(VkSubmitInfo2);
-      cmd_size = sizeof(VkCommandBufferSubmitInfo);
-      break;
-   default:
-      unreachable("unexpected batch type");
-   }
-
-   /* space for copied batches */
-   alloc_size = batch_size * submit->batch_count;
-   cmd_offset = alloc_size;
-
-   if (submit->has_feedback_fence) {
-      /* add space for an additional batch for fence feedback
-       * and move cmd offset
-       */
-      alloc_size += batch_size;
-      cmd_offset = alloc_size;
-
-      /* SubmitInfo2 needs a cmd buffer info struct for the fence
-       * feedback cmd
-       */
-      if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2)
-         alloc_size += cmd_size;
-   }
-
-   /* space for copied cmds and sem/query feedback cmds */
-   if (submit->has_feedback_semaphore || submit->has_feedback_query)
-      alloc_size += submit->feedback_cmd_buffer_count * cmd_size;
-
-   submit->temp.storage = vk_alloc(alloc, alloc_size, VN_DEFAULT_ALIGN,
-                                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-
+   /* for original batches or a new batch to hold feedback fence cmd */
+   const size_t total_batch_size =
+      vn_get_batch_size(submit) * MAX2(submit->batch_count, 1);
+   /* for fence, timeline semaphore and query feedback cmds */
+   const size_t total_cmd_size =
+      vn_get_cmd_size(submit) * MAX2(submit->cmd_count, 1);
+   /* for fixing command buffer counts in device group info, if it exists */
+   const size_t total_pnext_size =
+      submit->pnext_count * sizeof(struct vn_submit_info_pnext_fix);
+   const size_t total_dev_mask_size =
+      submit->dev_mask_count * sizeof(uint32_t);
+   submit->temp.storage = vn_cached_storage_get(
+      &queue->storage, total_batch_size + total_cmd_size + total_pnext_size +
+                          total_dev_mask_size);
    if (!submit->temp.storage)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    submit->temp.batches = submit->temp.storage;
-   submit->temp.cmds = submit->temp.storage + cmd_offset;
-
-   return VK_SUCCESS;
-}
-
-struct vn_feedback_src {
-   struct vn_feedback_slot *src_slot;
-   VkCommandBuffer *commands;
-
-   struct list_head head;
-};
-
-static VkResult
-vn_timeline_semaphore_feedback_src_init(struct vn_device *dev,
-                                        struct vn_feedback_slot *slot,
-                                        struct vn_feedback_src *feedback_src,
-                                        const VkAllocationCallbacks *alloc)
-{
-   VkResult result;
-   VkDevice dev_handle = vn_device_to_handle(dev);
-
-   feedback_src->src_slot = vn_feedback_pool_alloc(
-      &dev->feedback_pool, VN_FEEDBACK_TYPE_TIMELINE_SEMAPHORE);
-
-   if (!feedback_src->src_slot)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   feedback_src->commands = vk_zalloc(
-      alloc, sizeof(feedback_src->commands) * dev->queue_family_count,
-      VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-
-   if (!feedback_src->commands) {
-      vn_feedback_pool_free(&dev->feedback_pool, feedback_src->src_slot);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-
-   for (uint32_t i = 0; i < dev->queue_family_count; i++) {
-      result = vn_feedback_cmd_alloc(dev_handle, &dev->cmd_pools[i], slot,
-                                     feedback_src->src_slot,
-                                     &feedback_src->commands[i]);
-      if (result != VK_SUCCESS) {
-         for (uint32_t j = 0; j < i; j++) {
-            vn_feedback_cmd_free(dev_handle, &dev->cmd_pools[j],
-                                 feedback_src->commands[j]);
-         }
-         vk_free(alloc, feedback_src->commands);
-         vn_feedback_pool_free(&dev->feedback_pool, feedback_src->src_slot);
-         return result;
-      }
-   }
+   submit->temp.cmds = submit->temp.storage + total_batch_size;
+   submit->temp.pnexts =
+      submit->temp.storage + total_batch_size + total_cmd_size;
+   submit->temp.dev_masks = submit->temp.storage + total_batch_size +
+                            total_cmd_size + total_pnext_size;
 
    return VK_SUCCESS;
 }
 
 static VkResult
-vn_set_sem_feedback_cmd(struct vn_queue *queue,
-                        struct vn_semaphore *sem,
-                        uint64_t counter,
-                        VkCommandBuffer *cmd_handle)
-{
-   VkResult result;
-   struct vk_queue *queue_vk = &queue->base.base;
-   struct vn_device *dev = (void *)queue_vk->base.device;
-   const VkAllocationCallbacks *alloc = &dev->base.base.alloc;
-   struct vn_feedback_src *free_feedback_src = NULL;
-
-   assert(sem->feedback.slot);
-
-   simple_mtx_lock(&sem->feedback.src_lists_mtx);
-   if (!list_is_empty(&sem->feedback.free_src_list)) {
-      free_feedback_src = list_first_entry(&sem->feedback.free_src_list,
-                                           struct vn_feedback_src, head);
-      list_move_to(&free_feedback_src->head, &sem->feedback.pending_src_list);
-   }
-   simple_mtx_unlock(&sem->feedback.src_lists_mtx);
-
-   if (!free_feedback_src) {
-      /* allocate a new src slot if none are free */
-      free_feedback_src =
-         vk_zalloc(alloc, sizeof(*free_feedback_src), VN_DEFAULT_ALIGN,
-                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-
-      if (!free_feedback_src)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-      result = vn_timeline_semaphore_feedback_src_init(
-         dev, sem->feedback.slot, free_feedback_src, alloc);
-      if (result != VK_SUCCESS) {
-         vk_free(alloc, free_feedback_src);
-         return result;
-      }
-
-      simple_mtx_lock(&sem->feedback.src_lists_mtx);
-      list_add(&free_feedback_src->head, &sem->feedback.pending_src_list);
-      simple_mtx_unlock(&sem->feedback.src_lists_mtx);
-   }
-
-   vn_feedback_set_counter(free_feedback_src->src_slot, counter);
-
-   for (uint32_t i = 0; i < dev->queue_family_count; i++) {
-      if (dev->queue_families[i] == queue_vk->queue_family_index) {
-         *cmd_handle = free_feedback_src->commands[i];
-         return VK_SUCCESS;
-      }
-   }
-
-   unreachable("bad feedback sem");
-}
-
-struct vn_feedback_cmds {
-   union {
-      void *cmds;
-      VkCommandBuffer *cmd_buffers;
-      VkCommandBufferSubmitInfo *cmd_buffer_infos;
-   };
-};
-
-static inline VkCommandBuffer *
-vn_get_feedback_cmd_handle(struct vn_queue_submission *submit,
-                           struct vn_feedback_cmds *feedback_cmds,
-                           uint32_t cmd_index)
-{
-   assert((submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO) ||
-          (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2));
-
-   return submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
-             ? &feedback_cmds->cmd_buffers[cmd_index]
-             : &feedback_cmds->cmd_buffer_infos[cmd_index].commandBuffer;
-}
-
-static VkResult
-vn_combine_query_feedback_batches_and_record(
-   VkDevice dev_handle,
-   VkCommandBuffer *cmd_handles,
-   uint32_t cmd_count,
-   uint32_t stride,
-   struct vn_feedback_cmd_pool *feedback_cmd_pool,
-   VkCommandBuffer *out_feedback_cmd_handle)
+vn_queue_submission_get_resolved_query_records(
+   struct vn_queue_submission *submit,
+   uint32_t batch_index,
+   struct vn_feedback_cmd_pool *fb_cmd_pool,
+   struct list_head *resolved_records)
 {
    struct vn_command_pool *cmd_pool =
-      vn_command_pool_from_handle(feedback_cmd_pool->pool);
+      vn_command_pool_from_handle(fb_cmd_pool->pool_handle);
+   struct list_head dropped_records;
    VkResult result = VK_SUCCESS;
 
-   struct list_head combined_batches;
-   list_inithead(&combined_batches);
-
-   uintptr_t cmd_handle_ptr = (uintptr_t)cmd_handles;
+   list_inithead(resolved_records);
+   list_inithead(&dropped_records);
+   const uint32_t cmd_count = vn_get_cmd_count(submit, batch_index);
    for (uint32_t i = 0; i < cmd_count; i++) {
-      struct vn_command_buffer *cmd =
-         vn_command_buffer_from_handle(*(VkCommandBuffer *)cmd_handle_ptr);
+      struct vn_command_buffer *cmd = vn_get_cmd(submit, batch_index, i);
 
-      list_for_each_entry(struct vn_feedback_query_batch, batch,
-                          &cmd->builder.query_batches, head) {
-         if (!batch->copy) {
-            list_for_each_entry_safe(struct vn_feedback_query_batch,
-                                     batch_clone, &combined_batches, head) {
+      list_for_each_entry(struct vn_cmd_query_record, record,
+                          &cmd->builder.query_records, head) {
+         if (!record->copy) {
+            list_for_each_entry_safe(struct vn_cmd_query_record, prev,
+                                     resolved_records, head) {
                /* If we previously added a query feedback that is now getting
                 * reset, remove it since it is now a no-op and the deferred
                 * feedback copy will cause a hang waiting for the reset query
                 * to become available.
                 */
-               if (batch_clone->copy &&
-                   (vn_query_pool_to_handle(batch_clone->query_pool) ==
-                    vn_query_pool_to_handle(batch->query_pool)) &&
-                   batch_clone->query >= batch->query &&
-                   batch_clone->query < batch->query + batch->query_count) {
-                  simple_mtx_lock(&feedback_cmd_pool->mutex);
-                  list_move_to(&batch_clone->head,
-                               &cmd_pool->free_query_batches);
-                  simple_mtx_unlock(&feedback_cmd_pool->mutex);
-               }
+               if (prev->copy && prev->query_pool == record->query_pool &&
+                   prev->query >= record->query &&
+                   prev->query < record->query + record->query_count)
+                  list_move_to(&prev->head, &dropped_records);
             }
          }
 
-         simple_mtx_lock(&feedback_cmd_pool->mutex);
-         struct vn_feedback_query_batch *batch_clone =
-            vn_cmd_query_batch_alloc(cmd_pool, batch->query_pool,
-                                     batch->query, batch->query_count,
-                                     batch->copy);
-         simple_mtx_unlock(&feedback_cmd_pool->mutex);
-         if (!batch_clone) {
+         simple_mtx_lock(&fb_cmd_pool->mutex);
+         struct vn_cmd_query_record *curr = vn_cmd_pool_alloc_query_record(
+            cmd_pool, record->query_pool, record->query, record->query_count,
+            record->copy);
+         simple_mtx_unlock(&fb_cmd_pool->mutex);
+
+         if (!curr) {
+            list_splicetail(resolved_records, &dropped_records);
             result = VK_ERROR_OUT_OF_HOST_MEMORY;
-            goto recycle_combined_batches;
+            goto out_free_dropped_records;
          }
 
-         list_addtail(&batch_clone->head, &combined_batches);
+         list_addtail(&curr->head, resolved_records);
       }
-
-      cmd_handle_ptr += stride;
    }
 
-   result = vn_feedback_query_batch_record(dev_handle, feedback_cmd_pool,
-                                           &combined_batches,
-                                           out_feedback_cmd_handle);
+   /* further resolve to batch sequential queries */
+   struct vn_cmd_query_record *curr =
+      list_first_entry(resolved_records, struct vn_cmd_query_record, head);
+   list_for_each_entry_safe(struct vn_cmd_query_record, next,
+                            resolved_records, head) {
+      if (curr->query_pool == next->query_pool && curr->copy == next->copy) {
+         if (curr->query + curr->query_count == next->query) {
+            curr->query_count += next->query_count;
+            list_move_to(&next->head, &dropped_records);
+         } else if (curr->query == next->query + next->query_count) {
+            curr->query = next->query;
+            curr->query_count += next->query_count;
+            list_move_to(&next->head, &dropped_records);
+         } else {
+            curr = next;
+         }
+      } else {
+         curr = next;
+      }
+   }
 
-recycle_combined_batches:
-   simple_mtx_lock(&feedback_cmd_pool->mutex);
-   list_for_each_entry_safe(struct vn_feedback_query_batch, batch_clone,
-                            &combined_batches, head)
-      list_move_to(&batch_clone->head, &cmd_pool->free_query_batches);
-   simple_mtx_unlock(&feedback_cmd_pool->mutex);
-
+out_free_dropped_records:
+   simple_mtx_lock(&fb_cmd_pool->mutex);
+   vn_cmd_pool_free_query_records(cmd_pool, &dropped_records);
+   simple_mtx_unlock(&fb_cmd_pool->mutex);
    return result;
 }
 
 static VkResult
 vn_queue_submission_add_query_feedback(struct vn_queue_submission *submit,
-                                       uint32_t cmd_count,
-                                       struct vn_feedback_cmds *feedback_cmds)
+                                       uint32_t batch_index,
+                                       uint32_t *new_cmd_count)
 {
    struct vk_queue *queue_vk = vk_queue_from_handle(submit->queue_handle);
-   VkDevice dev_handle = vk_device_to_handle(queue_vk->base.device);
-   struct vn_device *dev = vn_device_from_handle(dev_handle);
-   VkCommandBuffer *src_cmd_handles =
-      vn_get_feedback_cmd_handle(submit, feedback_cmds, 0);
-   VkCommandBuffer *feedback_cmd_handle =
-      vn_get_feedback_cmd_handle(submit, feedback_cmds, cmd_count);
-   const uint32_t stride = submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
-                              ? sizeof(VkCommandBuffer)
-                              : sizeof(VkCommandBufferSubmitInfo);
+   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+   VkResult result;
 
-   struct vn_feedback_cmd_pool *feedback_cmd_pool = NULL;
+   struct vn_feedback_cmd_pool *fb_cmd_pool = NULL;
    for (uint32_t i = 0; i < dev->queue_family_count; i++) {
       if (dev->queue_families[i] == queue_vk->queue_family_index) {
-         feedback_cmd_pool = &dev->cmd_pools[i];
+         fb_cmd_pool = &dev->fb_cmd_pools[i];
          break;
       }
    }
+   assert(fb_cmd_pool);
 
-   VkResult result = vn_combine_query_feedback_batches_and_record(
-      dev_handle, src_cmd_handles, cmd_count, stride, feedback_cmd_pool,
-      feedback_cmd_handle);
+   struct list_head resolved_records;
+   result = vn_queue_submission_get_resolved_query_records(
+      submit, batch_index, fb_cmd_pool, &resolved_records);
    if (result != VK_SUCCESS)
       return result;
 
-   /* link query feedback cmd lifecycle with a cmd in the original batch so
-    * that the feedback cmd can be reset and recycled when that cmd gets
-    * reset/freed.
-    *
-    * Avoid cmd buffers with VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
-    * since we don't know if all its instances have completed execution.
-    * Should be rare enough to just log and leak the feedback cmd.
-    */
-   struct vn_command_buffer *linked_cmd = NULL;
-   for (uint32_t i = 0; i < cmd_count; i++) {
-      VkCommandBuffer *cmd_handle =
-         vn_get_feedback_cmd_handle(submit, feedback_cmds, i);
-      struct vn_command_buffer *cmd =
-         vn_command_buffer_from_handle(*cmd_handle);
-      if (!cmd->builder.is_simultaneous) {
-         linked_cmd = cmd;
+   /* currently the reset query is always recorded */
+   assert(!list_is_empty(&resolved_records));
+   struct vn_query_feedback_cmd *qfb_cmd;
+   result = vn_query_feedback_cmd_alloc(vn_device_to_handle(dev), fb_cmd_pool,
+                                        &resolved_records, &qfb_cmd);
+   if (result == VK_SUCCESS) {
+      /* link query feedback cmd lifecycle with a cmd in the original batch so
+       * that the feedback cmd can be reset and recycled when that cmd gets
+       * reset/freed.
+       *
+       * Avoid cmd buffers with VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+       * since we don't know if all its instances have completed execution.
+       * Should be rare enough to just log and leak the feedback cmd.
+       */
+      bool found_companion_cmd = false;
+      const uint32_t cmd_count = vn_get_cmd_count(submit, batch_index);
+      for (uint32_t i = 0; i < cmd_count; i++) {
+         struct vn_command_buffer *cmd = vn_get_cmd(submit, batch_index, i);
+         if (!cmd->builder.is_simultaneous) {
+            cmd->linked_qfb_cmd = qfb_cmd;
+            found_companion_cmd = true;
+            break;
+         }
+      }
+      if (!found_companion_cmd)
+         vn_log(dev->instance, "WARN: qfb cmd has leaked!");
+
+      vn_set_temp_cmd(submit, (*new_cmd_count)++, qfb_cmd->cmd_handle);
+   }
+
+   simple_mtx_lock(&fb_cmd_pool->mutex);
+   vn_cmd_pool_free_query_records(
+      vn_command_pool_from_handle(fb_cmd_pool->pool_handle),
+      &resolved_records);
+   simple_mtx_unlock(&fb_cmd_pool->mutex);
+
+   return result;
+}
+
+struct vn_semaphore_feedback_cmd *
+vn_semaphore_get_feedback_cmd(struct vn_device *dev,
+                              struct vn_semaphore *sem);
+
+static VkResult
+vn_queue_submission_add_semaphore_feedback(struct vn_queue_submission *submit,
+                                           uint32_t batch_index,
+                                           uint32_t signal_index,
+                                           uint32_t *new_cmd_count)
+{
+   struct vn_semaphore *sem = vn_semaphore_from_handle(
+      vn_get_signal_semaphore(submit, batch_index, signal_index));
+   if (!sem->feedback.slot)
+      return VK_SUCCESS;
+
+   VK_FROM_HANDLE(vk_queue, queue_vk, submit->queue_handle);
+   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+   struct vn_semaphore_feedback_cmd *sfb_cmd =
+      vn_semaphore_get_feedback_cmd(dev, sem);
+   if (!sfb_cmd)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   const uint64_t counter =
+      vn_get_signal_semaphore_counter(submit, batch_index, signal_index);
+   vn_feedback_set_counter(sfb_cmd->src_slot, counter);
+
+   VkCommandBuffer sfb_cmd_handle = VK_NULL_HANDLE;
+   for (uint32_t i = 0; i < dev->queue_family_count; i++) {
+      if (dev->queue_families[i] == queue_vk->queue_family_index) {
+         sfb_cmd_handle = sfb_cmd->cmd_handles[i];
          break;
       }
    }
+   assert(sfb_cmd_handle != VK_NULL_HANDLE);
 
-   if (!linked_cmd) {
-      vn_log(dev->instance,
-             "Could not find non simultaneous cmd to link query feedback\n");
-      return VK_SUCCESS;
-   }
-
-   /* If a cmd that was submitted previously and already has a feedback cmd
-    * linked, as long as VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT is not
-    * set we can assume it has completed execution and is no longer in the
-    * pending state so its safe to recycle the old feedback command before
-    * linking a new one. Defer the actual recycle operation to
-    * vn_queue_submission_cleanup.
-    */
-   if (linked_cmd->linked_query_feedback_cmd)
-      submit->recycle_query_feedback_cmd =
-         linked_cmd->linked_query_feedback_cmd;
-
-   linked_cmd->linked_query_feedback_cmd =
-      vn_command_buffer_from_handle(*feedback_cmd_handle);
-
+   vn_set_temp_cmd(submit, (*new_cmd_count)++, sfb_cmd_handle);
    return VK_SUCCESS;
 }
 
-static VkResult
-vn_queue_submission_add_sem_feedback(struct vn_queue_submission *submit,
-                                     uint32_t batch_index,
-                                     uint32_t cmd_buffer_count,
-                                     struct vn_feedback_cmds *feedback_cmds)
+static void
+vn_queue_submission_add_fence_feedback(struct vn_queue_submission *submit,
+                                       uint32_t batch_index,
+                                       uint32_t *new_cmd_count)
 {
-   struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
-   uint32_t signal_semaphore_count =
-      vn_get_signal_semaphore_count(submit, batch_index);
-   VkResult result;
+   VK_FROM_HANDLE(vk_queue, queue_vk, submit->queue_handle);
+   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+   struct vn_fence *fence = vn_fence_from_handle(submit->fence_handle);
 
-   /* Set the sem feedback cmds we appended in our copy of cmd buffers
-    * with cmds to write the signal value.
-    */
-   uint32_t cmd_index = cmd_buffer_count;
-   for (uint32_t i = 0; i < signal_semaphore_count; i++) {
-      struct vn_semaphore *sem = vn_semaphore_from_handle(
-         vn_get_signal_semaphore(submit, batch_index, i));
-
-      if (sem->feedback.slot) {
-         VkCommandBuffer *cmd_handle =
-            vn_get_feedback_cmd_handle(submit, feedback_cmds, cmd_index);
-
-         uint64_t counter =
-            vn_get_signal_semaphore_counter(submit, batch_index, i);
-
-         result = vn_set_sem_feedback_cmd(queue, sem, counter, cmd_handle);
-         if (result != VK_SUCCESS)
-            return result;
-
-         cmd_index++;
+   VkCommandBuffer ffb_cmd_handle = VK_NULL_HANDLE;
+   for (uint32_t i = 0; i < dev->queue_family_count; i++) {
+      if (dev->queue_families[i] == queue_vk->queue_family_index) {
+         ffb_cmd_handle = fence->feedback.commands[i];
+         break;
       }
    }
+   assert(ffb_cmd_handle != VK_NULL_HANDLE);
 
-   return VK_SUCCESS;
+   vn_set_temp_cmd(submit, (*new_cmd_count)++, ffb_cmd_handle);
 }
 
 static VkResult
 vn_queue_submission_add_feedback_cmds(struct vn_queue_submission *submit,
                                       uint32_t batch_index,
-                                      uint32_t cmd_buffer_count,
-                                      uint32_t feedback_cmd_count,
-                                      bool batch_has_feedback_query,
-                                      bool batch_has_feedback_sem,
-                                      struct vn_feedback_cmds *feedback_cmds)
+                                      uint32_t feedback_types)
 {
    VkResult result;
-   uint32_t new_cmd_buffer_count = cmd_buffer_count + feedback_cmd_count;
+   uint32_t new_cmd_count = vn_get_cmd_count(submit, batch_index);
 
-   /* Update SubmitInfo to use our copy of cmd buffers with sem adn query
-    * feedback cmds appended and update the cmd buffer count.
-    * SubmitInfo2 also needs to initialize the cmd buffer info struct.
-    */
-   switch (submit->batch_type) {
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO: {
-      VkSubmitInfo *submit_info = &submit->temp.submit_batches[batch_index];
-
-      submit_info->pCommandBuffers = feedback_cmds->cmd_buffers;
-      submit_info->commandBufferCount = new_cmd_buffer_count;
-      break;
+   if (feedback_types & VN_FEEDBACK_TYPE_QUERY) {
+      result = vn_queue_submission_add_query_feedback(submit, batch_index,
+                                                      &new_cmd_count);
+      if (result != VK_SUCCESS)
+         return result;
    }
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO_2: {
-      VkSubmitInfo2 *submit_info2 =
-         &submit->temp.submit_batches2[batch_index];
 
-      for (uint32_t i = cmd_buffer_count; i < new_cmd_buffer_count; i++) {
-         VkCommandBufferSubmitInfo *cmd_buffer_info =
-            &feedback_cmds->cmd_buffer_infos[i];
-
-         cmd_buffer_info->sType =
-            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-         cmd_buffer_info->pNext = NULL;
-         cmd_buffer_info->deviceMask = 0;
+   if (feedback_types & VN_FEEDBACK_TYPE_SEMAPHORE) {
+      const uint32_t signal_count =
+         vn_get_signal_semaphore_count(submit, batch_index);
+      for (uint32_t i = 0; i < signal_count; i++) {
+         result = vn_queue_submission_add_semaphore_feedback(
+            submit, batch_index, i, &new_cmd_count);
+         if (result != VK_SUCCESS)
+            return result;
       }
-
-      submit_info2->pCommandBufferInfos = feedback_cmds->cmd_buffer_infos;
-      submit_info2->commandBufferInfoCount = new_cmd_buffer_count;
-      break;
-   }
-   default:
-      unreachable("unexpected batch type");
+      if (vn_fix_batch_cmd_count_for_zink_sync(submit, batch_index,
+                                               new_cmd_count))
+         return VK_SUCCESS;
    }
 
-   if (batch_has_feedback_query) {
-      result = vn_queue_submission_add_query_feedback(
-         submit, cmd_buffer_count, feedback_cmds);
-      if (result != VK_SUCCESS)
-         return result;
-
-      /* increment for the cmd buffer used for query feedback cmd */
-      cmd_buffer_count++;
+   if (feedback_types & VN_FEEDBACK_TYPE_FENCE) {
+      vn_queue_submission_add_fence_feedback(submit, batch_index,
+                                             &new_cmd_count);
    }
 
-   if (batch_has_feedback_sem) {
-      result = vn_queue_submission_add_sem_feedback(
-         submit, batch_index, cmd_buffer_count, feedback_cmds);
-      if (result != VK_SUCCESS)
-         return result;
+   if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
+      VkSubmitInfo2 *batch = &submit->temp.submit2_batches[batch_index];
+      batch->pCommandBufferInfos = submit->temp.cmd_infos;
+      batch->commandBufferInfoCount = new_cmd_count;
+   } else {
+      VkSubmitInfo *batch = &submit->temp.submit_batches[batch_index];
+      batch->pCommandBuffers = submit->temp.cmd_handles;
+      batch->commandBufferCount = new_cmd_count;
+
+      const VkDeviceGroupSubmitInfo *device_group = vk_find_struct_const(
+         submit->submit_batches[batch_index].pNext, DEVICE_GROUP_SUBMIT_INFO);
+      if (device_group)
+         vn_fix_device_group_cmd_count(submit, batch_index);
    }
 
    return VK_SUCCESS;
 }
 
-static const VkCommandBuffer *
-vn_get_fence_feedback_cmd(struct vn_queue *queue, struct vn_fence *fence)
-{
-   struct vk_queue *queue_vk = &queue->base.base;
-   struct vn_device *dev = (void *)queue_vk->base.device;
-
-   assert(fence->feedback.slot);
-
-   for (uint32_t i = 0; i < dev->queue_family_count; i++) {
-      if (dev->queue_families[i] == queue_vk->queue_family_index)
-         return &fence->feedback.commands[i];
-   }
-
-   unreachable("bad feedback fence");
-}
-
-static void
-vn_queue_submission_add_fence_feedback(
-   struct vn_queue_submission *submit,
-   VkCommandBufferSubmitInfo *fence_feedback_cmd)
+static VkResult
+vn_queue_submission_setup_batch(struct vn_queue_submission *submit,
+                                uint32_t batch_index)
 {
    struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
-   struct vn_fence *fence = vn_fence_from_handle(submit->fence_handle);
+   uint32_t feedback_types = 0;
+   uint32_t extra_cmd_count = 0;
 
-   assert(fence->feedback.slot);
-
-   const VkCommandBuffer *cmd_handle =
-      vn_get_fence_feedback_cmd(queue, fence);
-
-   /* These structs were not initialized during alloc_storage */
-   switch (submit->batch_type) {
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO: {
-      VkSubmitInfo *submit_info =
-         &submit->temp.submit_batches[submit->batch_count];
-
-      *submit_info = (VkSubmitInfo){
-         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-         .commandBufferCount = 1,
-         .pCommandBuffers = cmd_handle,
-      };
-      break;
-   }
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO_2: {
-      *fence_feedback_cmd = (VkCommandBufferSubmitInfo){
-         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-         .commandBuffer = *cmd_handle,
-      };
-
-      VkSubmitInfo2 *submit_info2 =
-         &submit->temp.submit_batches2[submit->batch_count];
-
-      *submit_info2 = (VkSubmitInfo2){
-         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-         .commandBufferInfoCount = 1,
-         .pCommandBufferInfos = fence_feedback_cmd,
-      };
-      break;
-   }
-   default:
-      unreachable("unexpected batch type");
+   const uint32_t signal_count =
+      vn_get_signal_semaphore_count(submit, batch_index);
+   for (uint32_t i = 0; i < signal_count; i++) {
+      struct vn_semaphore *sem = vn_semaphore_from_handle(
+         vn_get_signal_semaphore(submit, batch_index, i));
+      if (sem->feedback.slot && queue->can_feedback) {
+         feedback_types |= VN_FEEDBACK_TYPE_SEMAPHORE;
+         extra_cmd_count++;
+      }
    }
 
-   submit->batch_count++;
+   const uint32_t cmd_count = vn_get_cmd_count(submit, batch_index);
+   for (uint32_t i = 0; i < cmd_count; i++) {
+      struct vn_command_buffer *cmd = vn_get_cmd(submit, batch_index, i);
+      if (!list_is_empty(&cmd->builder.query_records)) {
+         feedback_types |= VN_FEEDBACK_TYPE_QUERY;
+         extra_cmd_count++;
+         break;
+      }
+   }
+
+   if (submit->feedback_types & VN_FEEDBACK_TYPE_FENCE &&
+       batch_index == submit->batch_count - 1) {
+      feedback_types |= VN_FEEDBACK_TYPE_FENCE;
+      extra_cmd_count++;
+   }
+
+   /* If the batch has qfb, sfb or ffb, copy the original commands and append
+    * feedback cmds.
+    * If this is the second to last batch and the last batch a zink sync batch
+    * which is empty but has feedback, also copy the original commands for
+    * this batch so that the last batch's feedback can be appended to it.
+    */
+   if (feedback_types || (batch_index == submit->batch_count - 2 &&
+                          submit->has_zink_sync_batch)) {
+      const size_t cmd_size = vn_get_cmd_size(submit);
+      const size_t total_cmd_size = cmd_count * cmd_size;
+      /* copy only needed for non-empty batches */
+      if (total_cmd_size) {
+         memcpy(submit->temp.cmds, vn_get_cmds(submit, batch_index),
+                total_cmd_size);
+      }
+
+      VkResult result = vn_queue_submission_add_feedback_cmds(
+         submit, batch_index, feedback_types);
+      if (result != VK_SUCCESS)
+         return result;
+
+      /* advance the temp cmds for working on next batch cmds */
+      submit->temp.cmds += total_cmd_size + (extra_cmd_count * cmd_size);
+   }
+
+   return VK_SUCCESS;
 }
 
 static VkResult
 vn_queue_submission_setup_batches(struct vn_queue_submission *submit)
 {
-   VkResult result;
-   size_t batch_size = 0;
-   size_t cmd_size = 0;
+   assert(submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2 ||
+          submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO);
 
-   if (!submit->has_feedback_fence && !submit->has_feedback_semaphore &&
-       !submit->has_feedback_query)
+   if (!submit->feedback_types)
       return VK_SUCCESS;
 
-   switch (submit->batch_type) {
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO:
-      batch_size = sizeof(VkSubmitInfo);
-      cmd_size = sizeof(VkCommandBuffer);
-      break;
-   case VK_STRUCTURE_TYPE_SUBMIT_INFO_2:
-      batch_size = sizeof(VkSubmitInfo2);
-      cmd_size = sizeof(VkCommandBufferSubmitInfo);
-      break;
-   default:
-      unreachable("unexpected batch type");
-   }
-
-   /* Copy batches and leave an empty batch for fence feedback.
-    * Timeline semaphore and query feedback also require a copy
-    * to modify cmd buffer.
-    * Only needed for non-empty submissions
+   /* For a submission that is:
+    * - non-empty: copy batches for adding feedbacks
+    * - empty: initialize a batch for fence feedback
     */
    if (submit->batch_count) {
       memcpy(submit->temp.batches, submit->batches,
-             batch_size * submit->batch_count);
-   }
-
-   /* For any batches with semaphore or query feedback, copy
-    * the original cmd_buffer handles and append feedback cmds.
-    */
-   uint32_t cmd_offset = 0;
-   for (uint32_t batch_index = 0; batch_index < submit->batch_count;
-        batch_index++) {
-      uint32_t cmd_buffer_count =
-         vn_get_cmd_buffer_count(submit, batch_index);
-      uint32_t signal_count =
-         vn_get_signal_semaphore_count(submit, batch_index);
-
-      bool batch_has_feedback_sem = false;
-      uint32_t feedback_cmd_count = 0;
-      for (uint32_t i = 0; i < signal_count; i++) {
-         struct vn_semaphore *sem = vn_semaphore_from_handle(
-            vn_get_signal_semaphore(submit, batch_index, i));
-
-         if (sem->feedback.slot) {
-            feedback_cmd_count++;
-            batch_has_feedback_sem = true;
-         }
-      }
-
-      bool batch_has_feedback_query = false;
-      for (uint32_t i = 0; i < cmd_buffer_count; i++) {
-         struct vn_command_buffer *cmd = vn_command_buffer_from_handle(
-            vn_get_cmd_handle(submit, batch_index, i));
-         if (!list_is_empty(&cmd->builder.query_batches)) {
-            batch_has_feedback_query = true;
-         }
-      }
-
-      if (batch_has_feedback_query)
-         feedback_cmd_count++;
-
-      if (feedback_cmd_count) {
-         struct vn_feedback_cmds feedback_cmds = {
-            .cmds = submit->temp.cmds + cmd_offset,
+             vn_get_batch_size(submit) * submit->batch_count);
+   } else {
+      assert(submit->feedback_types & VN_FEEDBACK_TYPE_FENCE);
+      if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
+         submit->temp.submit2_batches[0] = (VkSubmitInfo2){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
          };
-
-         size_t cmd_buffer_size = cmd_buffer_count * cmd_size;
-         /* copy only needed for non-empty batches */
-         if (cmd_buffer_size) {
-            memcpy(feedback_cmds.cmds,
-                   vn_get_cmd_buffer_ptr(submit, batch_index),
-                   cmd_buffer_size);
-         }
-
-         result = vn_queue_submission_add_feedback_cmds(
-            submit, batch_index, cmd_buffer_count, feedback_cmd_count,
-            batch_has_feedback_query, batch_has_feedback_sem, &feedback_cmds);
-         if (result != VK_SUCCESS)
-            return result;
-
-         /* Set offset to next batches cmd_buffers */
-         cmd_offset += cmd_buffer_size + (feedback_cmd_count * cmd_size);
+      } else {
+         submit->temp.submit_batches[0] = (VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         };
       }
+      submit->batch_count = 1;
+      submit->batches = submit->temp.batches;
    }
 
-   if (submit->has_feedback_fence) {
-      VkCommandBufferSubmitInfo *fence_feedback_cmd =
-         submit->temp.cmds + cmd_offset;
-      vn_queue_submission_add_fence_feedback(submit, fence_feedback_cmd);
+   for (uint32_t i = 0; i < submit->batch_count; i++) {
+      VkResult result = vn_queue_submission_setup_batch(submit, i);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
-   submit->submit_batches = submit->temp.submit_batches;
+   submit->batches = submit->temp.batches;
 
    return VK_SUCCESS;
 }
 
 static void
-vn_queue_sem_recycle_src_feedback(VkDevice dev_handle, VkSemaphore sem_handle)
-{
-
-   struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
-
-   if (!sem->feedback.slot)
-      return;
-
-   uint64_t curr_counter = 0;
-   vn_GetSemaphoreCounterValue(dev_handle, sem_handle, &curr_counter);
-
-   /* search pending src list for already signaled values*/
-   simple_mtx_lock(&sem->feedback.src_lists_mtx);
-   list_for_each_entry_safe(struct vn_feedback_src, feedback_src,
-                            &sem->feedback.pending_src_list, head) {
-      if (curr_counter >= vn_feedback_get_counter(feedback_src->src_slot)) {
-         list_move_to(&feedback_src->head, &sem->feedback.free_src_list);
-      }
-   }
-   simple_mtx_unlock(&sem->feedback.src_lists_mtx);
-}
-
-static void
-vn_queue_recycle_src_feedback(struct vn_queue_submission *submit)
+vn_queue_submission_cleanup_semaphore_feedback(
+   struct vn_queue_submission *submit)
 {
    struct vk_queue *queue_vk = vk_queue_from_handle(submit->queue_handle);
    VkDevice dev_handle = vk_device_to_handle(queue_vk->base.device);
 
-   for (uint32_t batch_index = 0; batch_index < submit->batch_count;
-        batch_index++) {
+   for (uint32_t i = 0; i < submit->batch_count; i++) {
+      const uint32_t wait_count = vn_get_wait_semaphore_count(submit, i);
+      for (uint32_t j = 0; j < wait_count; j++) {
+         VkSemaphore sem_handle = vn_get_wait_semaphore(submit, i, j);
+         struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+         if (!sem->feedback.slot)
+            continue;
 
-      uint32_t wait_count = vn_get_wait_semaphore_count(submit, batch_index);
-      uint32_t signal_count =
-         vn_get_signal_semaphore_count(submit, batch_index);
-
-      for (uint32_t i = 0; i < wait_count; i++) {
-         VkSemaphore sem_handle =
-            vn_get_wait_semaphore(submit, batch_index, i);
-         vn_queue_sem_recycle_src_feedback(dev_handle, sem_handle);
+         /* sfb pending cmds are recycled when signaled counter is updated */
+         uint64_t counter = 0;
+         vn_GetSemaphoreCounterValue(dev_handle, sem_handle, &counter);
       }
 
-      for (uint32_t i = 0; i < signal_count; i++) {
-         VkSemaphore sem_handle =
-            vn_get_signal_semaphore(submit, batch_index, i);
-         vn_queue_sem_recycle_src_feedback(dev_handle, sem_handle);
+      const uint32_t signal_count = vn_get_signal_semaphore_count(submit, i);
+      for (uint32_t j = 0; j < signal_count; j++) {
+         VkSemaphore sem_handle = vn_get_signal_semaphore(submit, i, j);
+         struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+         if (!sem->feedback.slot)
+            continue;
+
+         /* sfb pending cmds are recycled when signaled counter is updated */
+         uint64_t counter = 0;
+         vn_GetSemaphoreCounterValue(dev_handle, sem_handle, &counter);
       }
    }
 }
@@ -985,24 +962,9 @@ vn_queue_recycle_src_feedback(struct vn_queue_submission *submit)
 static void
 vn_queue_submission_cleanup(struct vn_queue_submission *submit)
 {
-   struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
-   const VkAllocationCallbacks *alloc = &queue->base.base.base.device->alloc;
-
-   if (submit->recycle_query_feedback_cmd) {
-      vn_ResetCommandBuffer(
-         vn_command_buffer_to_handle(submit->recycle_query_feedback_cmd), 0);
-      list_add(
-         &submit->recycle_query_feedback_cmd->feedback_head,
-         &submit->recycle_query_feedback_cmd->pool->free_query_feedback_cmds);
-   }
-
    /* TODO clean up pending src feedbacks on failure? */
-   if (submit->has_feedback_semaphore)
-      vn_queue_recycle_src_feedback(submit);
-
-   if (submit->has_feedback_fence || submit->has_feedback_semaphore ||
-       submit->has_feedback_query)
-      vk_free(alloc, submit->temp.storage);
+   if (submit->feedback_types & VN_FEEDBACK_TYPE_SEMAPHORE)
+      vn_queue_submission_cleanup_semaphore_feedback(submit);
 }
 
 static VkResult
@@ -1025,67 +987,20 @@ vn_queue_submission_prepare_submit(struct vn_queue_submission *submit)
    return VK_SUCCESS;
 }
 
-static void
-vn_queue_wsi_present(struct vn_queue_submission *submit)
-{
-   struct vk_queue *queue_vk = vk_queue_from_handle(submit->queue_handle);
-   struct vn_device *dev = (void *)queue_vk->base.device;
-
-   if (!submit->wsi_mem)
-      return;
-
-   if (dev->renderer->info.has_implicit_fencing) {
-      struct vn_renderer_submit_batch batch = {
-         .ring_idx = submit->external_payload.ring_idx,
-      };
-
-      uint32_t local_data[8];
-      struct vn_cs_encoder local_enc =
-         VN_CS_ENCODER_INITIALIZER_LOCAL(local_data, sizeof(local_data));
-      if (submit->external_payload.ring_seqno_valid) {
-         const uint64_t ring_id = vn_ring_get_id(dev->primary_ring);
-         vn_encode_vkWaitRingSeqnoMESA(&local_enc, 0, ring_id,
-                                       submit->external_payload.ring_seqno);
-         batch.cs_data = local_data;
-         batch.cs_size = vn_cs_encoder_get_len(&local_enc);
-      }
-
-      const struct vn_renderer_submit renderer_submit = {
-         .bos = &submit->wsi_mem->base_bo,
-         .bo_count = 1,
-         .batches = &batch,
-         .batch_count = 1,
-      };
-      vn_renderer_submit(dev->renderer, &renderer_submit);
-   } else {
-      if (VN_DEBUG(WSI)) {
-         static uint32_t num_rate_limit_warning = 0;
-
-         if (num_rate_limit_warning++ < 10)
-            vn_log(dev->instance,
-                   "forcing vkQueueWaitIdle before presenting");
-      }
-
-      vn_QueueWaitIdle(submit->queue_handle);
-   }
-}
-
 static VkResult
 vn_queue_submit(struct vn_queue_submission *submit)
 {
    struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
-   struct vn_device *dev = (void *)queue->base.base.base.device;
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
    struct vn_instance *instance = dev->instance;
    VkResult result;
 
    /* To ensure external components waiting on the correct fence payload,
     * below sync primitives must be installed after the submission:
     * - explicit fencing: sync file export
-    * - implicit fencing: dma-fence attached to the wsi bo
     *
     * We enforce above via an asynchronous vkQueueSubmit(2) via ring followed
     * by an asynchronous renderer submission to wait for the ring submission:
-    * - struct wsi_memory_signal_submit_info
     * - fence is an external fence
     * - has an external signal semaphore
     */
@@ -1101,7 +1016,7 @@ vn_queue_submit(struct vn_queue_submission *submit)
       if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
          result = vn_call_vkQueueSubmit2(
             dev->primary_ring, submit->queue_handle, submit->batch_count,
-            submit->submit_batches2, submit->fence_handle);
+            submit->submit2_batches, submit->fence_handle);
       } else {
          result = vn_call_vkQueueSubmit(
             dev->primary_ring, submit->queue_handle, submit->batch_count,
@@ -1113,22 +1028,22 @@ vn_queue_submit(struct vn_queue_submission *submit)
          return vn_error(instance, result);
       }
    } else {
-      struct vn_ring_submit_command instance_submit;
+      struct vn_ring_submit_command ring_submit;
       if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
          vn_submit_vkQueueSubmit2(
             dev->primary_ring, 0, submit->queue_handle, submit->batch_count,
-            submit->submit_batches2, submit->fence_handle, &instance_submit);
+            submit->submit2_batches, submit->fence_handle, &ring_submit);
       } else {
          vn_submit_vkQueueSubmit(dev->primary_ring, 0, submit->queue_handle,
                                  submit->batch_count, submit->submit_batches,
-                                 submit->fence_handle, &instance_submit);
+                                 submit->fence_handle, &ring_submit);
       }
-      if (!instance_submit.ring_seqno_valid) {
+      if (!ring_submit.ring_seqno_valid) {
          vn_queue_submission_cleanup(submit);
          return vn_error(instance, VK_ERROR_DEVICE_LOST);
       }
       submit->external_payload.ring_seqno_valid = true;
-      submit->external_payload.ring_seqno = instance_submit.ring_seqno;
+      submit->external_payload.ring_seqno = ring_submit.ring_seqno;
    }
 
    /* If external fence, track the submission's ring_idx to facilitate
@@ -1144,9 +1059,8 @@ vn_queue_submit(struct vn_queue_submission *submit)
    }
 
    for (uint32_t i = 0; i < submit->batch_count; i++) {
-      uint32_t signal_semaphore_count =
-         vn_get_signal_semaphore_count(submit, i);
-      for (uint32_t j = 0; j < signal_semaphore_count; j++) {
+      const uint32_t signal_count = vn_get_signal_semaphore_count(submit, i);
+      for (uint32_t j = 0; j < signal_count; j++) {
          struct vn_semaphore *sem =
             vn_semaphore_from_handle(vn_get_signal_semaphore(submit, i, j));
          if (sem->is_external) {
@@ -1156,20 +1070,21 @@ vn_queue_submit(struct vn_queue_submission *submit)
       }
    }
 
-   vn_queue_wsi_present(submit);
-
    vn_queue_submission_cleanup(submit);
 
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_QueueSubmit(VkQueue queue,
                uint32_t submitCount,
                const VkSubmitInfo *pSubmits,
                VkFence fence)
 {
    VN_TRACE_FUNC();
+
+   vn_tls_set_async_pipeline_create();
+   vn_wsi_flush(vn_queue_from_handle(queue));
 
    struct vn_queue_submission submit = {
       .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1182,30 +1097,184 @@ vn_QueueSubmit(VkQueue queue,
    return vn_queue_submit(&submit);
 }
 
-VkResult
-vn_QueueSubmit2(VkQueue queue,
+static VkResult
+vn_queue_submit_2_to_1(struct vn_device *dev,
+                       VkQueue queue_handle,
+                       const VkSubmitInfo2 *submit,
+                       VkFence fence_handle)
+{
+   VkResult result;
+   const void *pnext = NULL;
+
+   VkProtectedSubmitInfo _protected;
+   VkDeviceGroupSubmitInfo _group;
+   VkTimelineSemaphoreSubmitInfo _timeline;
+
+   STACK_ARRAY(VkSemaphore, _wait_sem_handles,
+               submit->waitSemaphoreInfoCount);
+   STACK_ARRAY(VkPipelineStageFlags, _wait_stages,
+               submit->waitSemaphoreInfoCount);
+   STACK_ARRAY(uint32_t, _wait_dev_indices, submit->waitSemaphoreInfoCount);
+   STACK_ARRAY(uint64_t, _wait_values, submit->waitSemaphoreInfoCount);
+   STACK_ARRAY(VkCommandBuffer, _cmd_handles, submit->commandBufferInfoCount);
+   STACK_ARRAY(uint32_t, _cmd_dev_indices, submit->commandBufferInfoCount);
+   STACK_ARRAY(VkSemaphore, _signal_sem_handles,
+               submit->signalSemaphoreInfoCount);
+   STACK_ARRAY(uint32_t, _signal_dev_indices,
+               submit->signalSemaphoreInfoCount);
+   STACK_ARRAY(uint64_t, _signal_values, submit->waitSemaphoreInfoCount);
+
+   if (submit->flags & VK_SUBMIT_PROTECTED_BIT) {
+      _protected = (VkProtectedSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO,
+         .pNext = pnext,
+         .protectedSubmit = VK_TRUE,
+      };
+      pnext = &_protected;
+   }
+
+   if (dev->device_mask > 1) {
+      for (uint32_t i = 0; i < submit->waitSemaphoreInfoCount; i++) {
+         _wait_dev_indices[i] = submit->pWaitSemaphoreInfos[i].deviceIndex;
+         _cmd_dev_indices[i] = submit->pCommandBufferInfos[i].deviceMask;
+         _signal_dev_indices[i] = submit->pWaitSemaphoreInfos[i].deviceIndex;
+      }
+      _group = (VkDeviceGroupSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+         .pNext = pnext,
+         .waitSemaphoreCount = submit->waitSemaphoreInfoCount,
+         .pWaitSemaphoreDeviceIndices = _wait_dev_indices,
+         .commandBufferCount = submit->commandBufferInfoCount,
+         .pCommandBufferDeviceMasks = _cmd_dev_indices,
+         .signalSemaphoreCount = submit->signalSemaphoreInfoCount,
+         .pSignalSemaphoreDeviceIndices = _signal_dev_indices,
+      };
+      pnext = &_group;
+   }
+
+   bool has_wait_timeline_sem = false;
+   for (uint32_t i = 0; i < submit->waitSemaphoreInfoCount; i++) {
+      _wait_sem_handles[i] = submit->pWaitSemaphoreInfos[i].semaphore;
+      _wait_stages[i] = submit->pWaitSemaphoreInfos[i].stageMask
+                           ? submit->pWaitSemaphoreInfos[i].stageMask
+                           : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+
+      VK_FROM_HANDLE(vn_semaphore, sem, _wait_sem_handles[i]);
+      has_wait_timeline_sem |= sem->type == VK_SEMAPHORE_TYPE_TIMELINE;
+   }
+   if (has_wait_timeline_sem) {
+      for (uint32_t i = 0; i < submit->waitSemaphoreInfoCount; i++)
+         _wait_values[i] = submit->pWaitSemaphoreInfos[i].value;
+   }
+
+   bool has_signal_timeline_sem = false;
+   for (uint32_t i = 0; i < submit->signalSemaphoreInfoCount; i++) {
+      _signal_sem_handles[i] = submit->pSignalSemaphoreInfos[i].semaphore;
+
+      VK_FROM_HANDLE(vn_semaphore, sem, _signal_sem_handles[i]);
+      has_signal_timeline_sem |= sem->type == VK_SEMAPHORE_TYPE_TIMELINE;
+   }
+   if (has_signal_timeline_sem) {
+      for (uint32_t i = 0; i < submit->signalSemaphoreInfoCount; i++)
+         _signal_values[i] = submit->pSignalSemaphoreInfos[i].value;
+   }
+
+   if (has_wait_timeline_sem || has_signal_timeline_sem) {
+      _timeline = (VkTimelineSemaphoreSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+         .pNext = pnext,
+         .waitSemaphoreValueCount =
+            has_wait_timeline_sem ? submit->waitSemaphoreInfoCount : 0,
+         .pWaitSemaphoreValues = _wait_values,
+         .signalSemaphoreValueCount =
+            has_signal_timeline_sem ? submit->signalSemaphoreInfoCount : 0,
+         .pSignalSemaphoreValues = _signal_values,
+      };
+      pnext = &_timeline;
+   }
+
+   for (uint32_t i = 0; i < submit->commandBufferInfoCount; i++)
+      _cmd_handles[i] = submit->pCommandBufferInfos[i].commandBuffer;
+
+   const VkSubmitInfo _submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .pNext = pnext,
+      .waitSemaphoreCount = submit->waitSemaphoreInfoCount,
+      .pWaitSemaphores = _wait_sem_handles,
+      .pWaitDstStageMask = _wait_stages,
+      .commandBufferCount = submit->commandBufferInfoCount,
+      .pCommandBuffers = _cmd_handles,
+      .signalSemaphoreCount = submit->signalSemaphoreInfoCount,
+      .pSignalSemaphores = _signal_sem_handles,
+   };
+   result = vn_queue_submit(&(struct vn_queue_submission){
+      .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .queue_handle = queue_handle,
+      .batch_count = 1,
+      .submit_batches = &_submit,
+      .fence_handle = fence_handle,
+   });
+
+   STACK_ARRAY_FINISH(_wait_sem_handles);
+   STACK_ARRAY_FINISH(_wait_stages);
+   STACK_ARRAY_FINISH(_wait_dev_indices);
+   STACK_ARRAY_FINISH(_wait_values);
+   STACK_ARRAY_FINISH(_cmd_handles);
+   STACK_ARRAY_FINISH(_cmd_dev_indices);
+   STACK_ARRAY_FINISH(_signal_sem_handles);
+   STACK_ARRAY_FINISH(_signal_dev_indices);
+   STACK_ARRAY_FINISH(_signal_values);
+
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vn_QueueSubmit2(VkQueue _queue,
                 uint32_t submitCount,
                 const VkSubmitInfo2 *pSubmits,
                 VkFence fence)
 {
    VN_TRACE_FUNC();
 
-   struct vn_queue_submission submit = {
-      .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .queue_handle = queue,
-      .batch_count = submitCount,
-      .submit_batches2 = pSubmits,
-      .fence_handle = fence,
-   };
+   VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
+   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+   struct vn_queue *queue = vn_queue_from_handle(_queue);
+   VkResult result;
 
-   return vn_queue_submit(&submit);
+   vn_tls_set_async_pipeline_create();
+   vn_wsi_flush(queue);
+
+   if (dev->base.vk.enabled_features.synchronization2) {
+      struct vn_queue_submission submit = {
+         .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+         .queue_handle = _queue,
+         .batch_count = submitCount,
+         .submit2_batches = pSubmits,
+         .fence_handle = fence,
+      };
+      result = vn_queue_submit(&submit);
+      if (result != VK_SUCCESS)
+         return result;
+   } else {
+      VN_TRACE_SCOPE("2->1");
+
+      for (uint32_t i = 0; i < submitCount; i++) {
+         result = vn_queue_submit_2_to_1(
+            dev, _queue, &pSubmits[i],
+            i == submitCount - 1 ? fence : VK_NULL_HANDLE);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+   }
+
+   return vn_wsi_fence_wait(dev, queue);
 }
 
 static VkResult
 vn_queue_bind_sparse_submit(struct vn_queue_submission *submit)
 {
    struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
-   struct vn_device *dev = (void *)queue->base.base.base.device;
+   struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
    struct vn_instance *instance = dev->instance;
    VkResult result;
 
@@ -1216,12 +1285,12 @@ vn_queue_bind_sparse_submit(struct vn_queue_submission *submit)
       if (result != VK_SUCCESS)
          return vn_error(instance, result);
    } else {
-      struct vn_ring_submit_command instance_submit;
+      struct vn_ring_submit_command ring_submit;
       vn_submit_vkQueueBindSparse(dev->primary_ring, 0, submit->queue_handle,
                                   submit->batch_count, submit->sparse_batches,
-                                  submit->fence_handle, &instance_submit);
+                                  submit->fence_handle, &ring_submit);
 
-      if (!instance_submit.ring_seqno_valid)
+      if (!ring_submit.ring_seqno_valid)
          return vn_error(instance, VK_ERROR_DEVICE_LOST);
    }
 
@@ -1233,7 +1302,7 @@ vn_queue_bind_sparse_submit_batch(struct vn_queue_submission *submit,
                                   uint32_t batch_index)
 {
    struct vn_queue *queue = vn_queue_from_handle(submit->queue_handle);
-   VkDevice dev_handle = vk_device_to_handle(queue->base.base.base.device);
+   VkDevice dev_handle = vk_device_to_handle(queue->base.vk.base.device);
    const VkBindSparseInfo *sparse_info = &submit->sparse_batches[batch_index];
    const VkSemaphore *signal_sem = sparse_info->pSignalSemaphores;
    uint32_t signal_sem_count = sparse_info->signalSemaphoreCount;
@@ -1352,7 +1421,7 @@ vn_queue_bind_sparse_submit_batch(struct vn_queue_submission *submit,
 
    /* Set the possible fence if on the last batch */
    VkFence fence_handle = VK_NULL_HANDLE;
-   if (submit->has_feedback_fence &&
+   if ((submit->feedback_types & VN_FEEDBACK_TYPE_FENCE) &&
        batch_index == (submit->batch_count - 1)) {
       fence_handle = submit->fence_handle;
    }
@@ -1362,15 +1431,20 @@ vn_queue_bind_sparse_submit_batch(struct vn_queue_submission *submit,
    if (result != VK_SUCCESS)
       return result;
 
-   result = vn_QueueSubmit(submit->queue_handle, 1, &batch_submit_info,
-                           fence_handle);
+   result = vn_queue_submit(&(struct vn_queue_submission){
+      .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .queue_handle = submit->queue_handle,
+      .batch_count = 1,
+      .submit_batches = &batch_submit_info,
+      .fence_handle = fence_handle,
+   });
    if (result != VK_SUCCESS)
       return result;
 
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_QueueBindSparse(VkQueue queue,
                    uint32_t bindInfoCount,
                    const VkBindSparseInfo *pBindInfo,
@@ -1378,6 +1452,8 @@ vn_QueueBindSparse(VkQueue queue,
 {
    VN_TRACE_FUNC();
    VkResult result;
+
+   vn_wsi_flush(vn_queue_from_handle(queue));
 
    struct vn_queue_submission submit = {
       .batch_type = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
@@ -1397,17 +1473,18 @@ vn_QueueBindSparse(VkQueue queue,
          return VK_SUCCESS;
 
       /* if empty batch, just send a vkQueueSubmit with the fence */
-      result =
-         vn_QueueSubmit(submit.queue_handle, 0, NULL, submit.fence_handle);
+      result = vn_queue_submit(&(struct vn_queue_submission){
+         .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .queue_handle = submit.queue_handle,
+         .fence_handle = submit.fence_handle,
+      });
       if (result != VK_SUCCESS)
          return result;
    }
 
    /* if feedback isn't used in the batch, can directly submit */
-   if (!submit.has_feedback_fence && !submit.has_feedback_semaphore &&
-       !submit.has_feedback_query) {
+   if (!submit.feedback_types)
       return vn_queue_bind_sparse_submit(&submit);
-   }
 
    for (uint32_t i = 0; i < submit.batch_count; i++) {
       result = vn_queue_bind_sparse_submit_batch(&submit, i);
@@ -1418,14 +1495,16 @@ vn_QueueBindSparse(VkQueue queue,
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_QueueWaitIdle(VkQueue _queue)
 {
    VN_TRACE_FUNC();
    struct vn_queue *queue = vn_queue_from_handle(_queue);
-   VkDevice dev_handle = vk_device_to_handle(queue->base.base.base.device);
+   VkDevice dev_handle = vk_device_to_handle(queue->base.vk.base.device);
    struct vn_device *dev = vn_device_from_handle(dev_handle);
    VkResult result;
+
+   vn_wsi_flush(queue);
 
    /* lazily create queue wait fence for queue idle waiting */
    if (queue->wait_fence == VK_NULL_HANDLE) {
@@ -1439,7 +1518,14 @@ vn_QueueWaitIdle(VkQueue _queue)
          return result;
    }
 
-   result = vn_QueueSubmit(_queue, 0, NULL, queue->wait_fence);
+   /* ensure the idle wait occurs after renderer fence submit */
+   vn_ring_roundtrip(dev->primary_ring);
+
+   result = vn_queue_submit(&(struct vn_queue_submission){
+      .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .queue_handle = _queue,
+      .fence_handle = queue->wait_fence,
+   });
    if (result != VK_SUCCESS)
       return result;
 
@@ -1475,17 +1561,6 @@ vn_fence_init_payloads(struct vn_device *dev,
    return VK_SUCCESS;
 }
 
-void
-vn_fence_signal_wsi(struct vn_device *dev, struct vn_fence *fence)
-{
-   struct vn_sync_payload *temp = &fence->temporary;
-
-   vn_sync_payload_release(dev, temp);
-   temp->type = VN_SYNC_TYPE_IMPORTED_SYNC_FD;
-   temp->fd = -1;
-   fence->payload = temp;
-}
-
 static VkResult
 vn_fence_feedback_init(struct vn_device *dev,
                        struct vn_fence *fence,
@@ -1498,12 +1573,6 @@ vn_fence_feedback_init(struct vn_device *dev,
    VkResult result;
 
    if (fence->is_external)
-      return VK_SUCCESS;
-
-   /* Fence feedback implementation relies on vkWaitForFences to cover the gap
-    * between feedback slot signaling and the actual fence signal operation.
-    */
-   if (unlikely(!dev->renderer->info.allow_vk_wait_syncs))
       return VK_SUCCESS;
 
    if (VN_PERF(NO_FENCE_FEEDBACK))
@@ -1524,11 +1593,11 @@ vn_fence_feedback_init(struct vn_device *dev,
    }
 
    for (uint32_t i = 0; i < dev->queue_family_count; i++) {
-      result = vn_feedback_cmd_alloc(dev_handle, &dev->cmd_pools[i], slot,
+      result = vn_feedback_cmd_alloc(dev_handle, &dev->fb_cmd_pools[i], slot,
                                      NULL, &cmd_handles[i]);
       if (result != VK_SUCCESS) {
          for (uint32_t j = 0; j < i; j++) {
-            vn_feedback_cmd_free(dev_handle, &dev->cmd_pools[j],
+            vn_feedback_cmd_free(dev_handle, &dev->fb_cmd_pools[j],
                                  cmd_handles[j]);
          }
          break;
@@ -1543,6 +1612,7 @@ vn_fence_feedback_init(struct vn_device *dev,
 
    fence->feedback.slot = slot;
    fence->feedback.commands = cmd_handles;
+   fence->feedback.pollable = true;
 
    return VK_SUCCESS;
 }
@@ -1558,7 +1628,7 @@ vn_fence_feedback_fini(struct vn_device *dev,
       return;
 
    for (uint32_t i = 0; i < dev->queue_family_count; i++) {
-      vn_feedback_cmd_free(dev_handle, &dev->cmd_pools[i],
+      vn_feedback_cmd_free(dev_handle, &dev->fb_cmd_pools[i],
                            fence->feedback.commands[i]);
    }
 
@@ -1567,7 +1637,7 @@ vn_fence_feedback_fini(struct vn_device *dev,
    vk_free(alloc, fence->feedback.commands);
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_CreateFence(VkDevice device,
                const VkFenceCreateInfo *pCreateInfo,
                const VkAllocationCallbacks *pAllocator,
@@ -1576,7 +1646,7 @@ vn_CreateFence(VkDevice device,
    VN_TRACE_FUNC();
    struct vn_device *dev = vn_device_from_handle(device);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
    const bool signaled = pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT;
    VkResult result;
 
@@ -1615,7 +1685,7 @@ out_object_base_fini:
    return vn_error(dev->instance, result);
 }
 
-void
+VKAPI_ATTR void VKAPI_CALL
 vn_DestroyFence(VkDevice device,
                 VkFence _fence,
                 const VkAllocationCallbacks *pAllocator)
@@ -1624,7 +1694,7 @@ vn_DestroyFence(VkDevice device,
    struct vn_device *dev = vn_device_from_handle(device);
    struct vn_fence *fence = vn_fence_from_handle(_fence);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    if (!fence)
       return;
@@ -1640,17 +1710,13 @@ vn_DestroyFence(VkDevice device,
    vk_free(alloc, fence);
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_ResetFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences)
 {
    VN_TRACE_FUNC();
    struct vn_device *dev = vn_device_from_handle(device);
 
-   /* TODO if the fence is shared-by-ref, this needs to be synchronous */
-   if (false)
-      vn_call_vkResetFences(dev->primary_ring, device, fenceCount, pFences);
-   else
-      vn_async_vkResetFences(dev->primary_ring, device, fenceCount, pFences);
+   vn_async_vkResetFences(dev->primary_ring, device, fenceCount, pFences);
 
    for (uint32_t i = 0; i < fenceCount; i++) {
       struct vn_fence *fence = vn_fence_from_handle(pFences[i]);
@@ -1661,24 +1727,30 @@ vn_ResetFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences)
       assert(perm->type == VN_SYNC_TYPE_DEVICE_ONLY);
       fence->payload = perm;
 
-      if (fence->feedback.slot)
+      if (fence->feedback.slot) {
          vn_feedback_reset_status(fence->feedback.slot);
+         fence->feedback.pollable = true;
+      }
    }
 
    return VK_SUCCESS;
 }
 
-VkResult
-vn_GetFenceStatus(VkDevice device, VkFence _fence)
+static VkResult
+vn_get_fence_status(VkDevice dev_handle,
+                    VkFence fence_handle,
+                    struct vn_relax_state *relax_state)
 {
-   struct vn_device *dev = vn_device_from_handle(device);
-   struct vn_fence *fence = vn_fence_from_handle(_fence);
+   struct vn_device *dev = vn_device_from_handle(dev_handle);
+   struct vn_fence *fence = vn_fence_from_handle(fence_handle);
    struct vn_sync_payload *payload = fence->payload;
 
    VkResult result;
    switch (payload->type) {
    case VN_SYNC_TYPE_DEVICE_ONLY:
-      if (fence->feedback.slot) {
+      if (fence->feedback.pollable) {
+         assert(fence->feedback.slot);
+
          result = vn_feedback_get_status(fence->feedback.slot);
          if (result == VK_SUCCESS) {
             /* When fence feedback slot gets signaled, the real fence
@@ -1689,11 +1761,28 @@ vn_GetFenceStatus(VkDevice device, VkFence _fence)
              * longer sees any fence status checks and falsely believes the
              * caller does not sync.
              */
-            vn_async_vkWaitForFences(dev->primary_ring, device, 1, &_fence,
-                                     VK_TRUE, UINT64_MAX);
+            vn_async_vkWaitForFences(dev->primary_ring, dev_handle, 1,
+                                     &fence_handle, VK_TRUE, UINT64_MAX);
+         } else if (relax_state && vn_relax_warn(relax_state)) {
+            /* Upon vn_relax warn order, emit a synchronous vkGetFenceStatus
+             * to catch renderer device lost. Meanwhile, validate consistency
+             * against ffb status if the fence is signaled.
+             */
+            result = vn_call_vkGetFenceStatus(dev->primary_ring, dev_handle,
+                                              fence_handle);
+            if (result == VK_ERROR_DEVICE_LOST) {
+               vn_log(dev->instance, "aborting on ffb device lost");
+               abort();
+            }
+            if (result == VK_SUCCESS &&
+                vn_feedback_get_status(fence->feedback.slot) != VK_SUCCESS) {
+               vn_log(dev->instance, "ERROR: ffb must be signaled now");
+               result = VK_ERROR_UNKNOWN;
+            }
          }
       } else {
-         result = vn_call_vkGetFenceStatus(dev->primary_ring, device, _fence);
+         result = vn_call_vkGetFenceStatus(dev->primary_ring, dev_handle,
+                                           fence_handle);
       }
       break;
    case VN_SYNC_TYPE_IMPORTED_SYNC_FD:
@@ -1703,20 +1792,29 @@ vn_GetFenceStatus(VkDevice device, VkFence _fence)
          result = errno == ETIME ? VK_NOT_READY : VK_ERROR_DEVICE_LOST;
       break;
    default:
-      unreachable("unexpected fence payload type");
+      UNREACHABLE("unexpected fence payload type");
       break;
    }
 
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vn_GetFenceStatus(VkDevice device, VkFence fence)
+{
+   struct vn_device *dev = vn_device_from_handle(device);
+   VkResult result = vn_get_fence_status(device, fence, NULL);
    return vn_result(dev->instance, result);
 }
 
 static VkResult
 vn_find_first_signaled_fence(VkDevice device,
                              const VkFence *fences,
-                             uint32_t count)
+                             uint32_t count,
+                             struct vn_relax_state *relax_state)
 {
    for (uint32_t i = 0; i < count; i++) {
-      VkResult result = vn_GetFenceStatus(device, fences[i]);
+      VkResult result = vn_get_fence_status(device, fences[i], relax_state);
       if (result == VK_SUCCESS || result < 0)
          return result;
    }
@@ -1724,11 +1822,14 @@ vn_find_first_signaled_fence(VkDevice device,
 }
 
 static VkResult
-vn_remove_signaled_fences(VkDevice device, VkFence *fences, uint32_t *count)
+vn_remove_signaled_fences(VkDevice device,
+                          VkFence *fences,
+                          uint32_t *count,
+                          struct vn_relax_state *relax_state)
 {
    uint32_t cur = 0;
    for (uint32_t i = 0; i < *count; i++) {
-      VkResult result = vn_GetFenceStatus(device, fences[i]);
+      VkResult result = vn_get_fence_status(device, fences[i], relax_state);
       if (result != VK_SUCCESS) {
          if (result < 0)
             return result;
@@ -1762,7 +1863,7 @@ vn_update_sync_result(struct vn_device *dev,
    return result;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_WaitForFences(VkDevice device,
                  uint32_t fenceCount,
                  const VkFence *pFences,
@@ -1771,38 +1872,30 @@ vn_WaitForFences(VkDevice device,
 {
    VN_TRACE_FUNC();
    struct vn_device *dev = vn_device_from_handle(device);
-   const VkAllocationCallbacks *alloc = &dev->base.base.alloc;
 
    const int64_t abs_timeout = os_time_get_absolute_timeout(timeout);
    VkResult result = VK_NOT_READY;
    if (fenceCount > 1 && waitAll) {
-      VkFence local_fences[8];
-      VkFence *fences = local_fences;
-      if (fenceCount > ARRAY_SIZE(local_fences)) {
-         fences =
-            vk_alloc(alloc, sizeof(*fences) * fenceCount, VN_DEFAULT_ALIGN,
-                     VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-         if (!fences)
-            return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-      memcpy(fences, pFences, sizeof(*fences) * fenceCount);
+      STACK_ARRAY(VkFence, fences, fenceCount);
+      typed_memcpy(fences, pFences, fenceCount);
 
       struct vn_relax_state relax_state =
-         vn_relax_init(dev->instance, "client");
+         vn_relax_init(dev->instance, VN_RELAX_REASON_FENCE);
       while (result == VK_NOT_READY) {
-         result = vn_remove_signaled_fences(device, fences, &fenceCount);
+         result = vn_remove_signaled_fences(device, fences, &fenceCount,
+                                            &relax_state);
          result =
             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
       }
       vn_relax_fini(&relax_state);
 
-      if (fences != local_fences)
-         vk_free(alloc, fences);
+      STACK_ARRAY_FINISH(fences);
    } else {
       struct vn_relax_state relax_state =
-         vn_relax_init(dev->instance, "client");
+         vn_relax_init(dev->instance, VN_RELAX_REASON_FENCE);
       while (result == VK_NOT_READY) {
-         result = vn_find_first_signaled_fence(device, pFences, fenceCount);
+         result = vn_find_first_signaled_fence(device, pFences, fenceCount,
+                                               &relax_state);
          result =
             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
       }
@@ -1866,7 +1959,7 @@ vn_sync_valid_fd(int fd)
    return (fd >= 0 && sync_valid_fd(fd)) || fd == -1;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_ImportFenceFdKHR(VkDevice device,
                     const VkImportFenceFdInfoKHR *pImportFenceFdInfo)
 {
@@ -1891,7 +1984,7 @@ vn_ImportFenceFdKHR(VkDevice device,
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_GetFenceFdKHR(VkDevice device,
                  const VkFenceGetFdInfoKHR *pGetFdInfo,
                  int *pFd)
@@ -1918,11 +2011,6 @@ vn_GetFenceFdKHR(VkDevice device,
 
       vn_sync_payload_release(dev, &fence->temporary);
       fence->payload = &fence->permanent;
-
-#ifdef VN_USE_WSI_PLATFORM
-      if (!dev->renderer->info.has_implicit_fencing)
-         sync_wait(fd, -1);
-#endif
    } else {
       assert(payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD);
 
@@ -1930,13 +2018,8 @@ vn_GetFenceFdKHR(VkDevice device,
       fd = payload->fd;
       payload->fd = -1;
 
-      /* reset host fence in case in signaled state before import */
-      result = vn_ResetFences(device, 1, &pGetFdInfo->fence);
-      if (result != VK_SUCCESS) {
-         /* transfer sync fd ownership back on error */
-         payload->fd = fd;
-         return result;
-      }
+      vn_sync_payload_release(dev, payload);
+      fence->payload = &fence->permanent;
    }
 
    *pFd = fd;
@@ -1976,22 +2059,36 @@ vn_semaphore_wait_external(struct vn_device *dev, struct vn_semaphore *sem)
    return true;
 }
 
-void
-vn_semaphore_signal_wsi(struct vn_device *dev, struct vn_semaphore *sem)
+struct vn_semaphore_feedback_cmd *
+vn_semaphore_get_feedback_cmd(struct vn_device *dev, struct vn_semaphore *sem)
 {
-   struct vn_sync_payload *temp = &sem->temporary;
+   struct vn_semaphore_feedback_cmd *sfb_cmd = NULL;
 
-   vn_sync_payload_release(dev, temp);
-   temp->type = VN_SYNC_TYPE_IMPORTED_SYNC_FD;
-   temp->fd = -1;
-   sem->payload = temp;
+   simple_mtx_lock(&sem->feedback.cmd_mtx);
+   if (!list_is_empty(&sem->feedback.free_cmds)) {
+      sfb_cmd = list_first_entry(&sem->feedback.free_cmds,
+                                 struct vn_semaphore_feedback_cmd, head);
+      list_move_to(&sfb_cmd->head, &sem->feedback.pending_cmds);
+      sem->feedback.free_cmd_count--;
+   }
+   simple_mtx_unlock(&sem->feedback.cmd_mtx);
+
+   if (!sfb_cmd) {
+      sfb_cmd = vn_semaphore_feedback_cmd_alloc(dev, sem->feedback.slot);
+
+      simple_mtx_lock(&sem->feedback.cmd_mtx);
+      list_add(&sfb_cmd->head, &sem->feedback.pending_cmds);
+      simple_mtx_unlock(&sem->feedback.cmd_mtx);
+   }
+
+   return sfb_cmd;
 }
 
 static VkResult
-vn_timeline_semaphore_feedback_init(struct vn_device *dev,
-                                    struct vn_semaphore *sem,
-                                    uint64_t initial_value,
-                                    const VkAllocationCallbacks *alloc)
+vn_semaphore_feedback_init(struct vn_device *dev,
+                           struct vn_semaphore *sem,
+                           uint64_t initial_value,
+                           const VkAllocationCallbacks *alloc)
 {
    struct vn_feedback_slot *slot;
 
@@ -2000,72 +2097,50 @@ vn_timeline_semaphore_feedback_init(struct vn_device *dev,
    if (sem->is_external)
       return VK_SUCCESS;
 
-   if (VN_PERF(NO_TIMELINE_SEM_FEEDBACK))
+   if (VN_PERF(NO_SEMAPHORE_FEEDBACK))
       return VK_SUCCESS;
 
-   slot = vn_feedback_pool_alloc(&dev->feedback_pool,
-                                 VN_FEEDBACK_TYPE_TIMELINE_SEMAPHORE);
+   slot =
+      vn_feedback_pool_alloc(&dev->feedback_pool, VN_FEEDBACK_TYPE_SEMAPHORE);
    if (!slot)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   list_inithead(&sem->feedback.pending_src_list);
-   list_inithead(&sem->feedback.free_src_list);
+   list_inithead(&sem->feedback.pending_cmds);
+   list_inithead(&sem->feedback.free_cmds);
 
    vn_feedback_set_counter(slot, initial_value);
 
-   simple_mtx_init(&sem->feedback.src_lists_mtx, mtx_plain);
-   simple_mtx_init(&sem->feedback.async_wait_mtx, mtx_plain);
+   simple_mtx_init(&sem->feedback.cmd_mtx, mtx_plain);
+   simple_mtx_init(&sem->feedback.counter_mtx, mtx_plain);
 
    sem->feedback.signaled_counter = initial_value;
    sem->feedback.slot = slot;
+   sem->feedback.pollable = true;
 
    return VK_SUCCESS;
 }
 
 static void
-vn_timeline_semaphore_feedback_free(struct vn_device *dev,
-                                    struct vn_feedback_src *feedback_src)
-{
-   VkDevice dev_handle = vn_device_to_handle(dev);
-   const VkAllocationCallbacks *alloc = &dev->base.base.alloc;
-
-   for (uint32_t i = 0; i < dev->queue_family_count; i++) {
-      vn_feedback_cmd_free(dev_handle, &dev->cmd_pools[i],
-                           feedback_src->commands[i]);
-   }
-   vk_free(alloc, feedback_src->commands);
-
-   vn_feedback_pool_free(&dev->feedback_pool, feedback_src->src_slot);
-   /* feedback_src was allocated laziy at submission time using the
-    * device level alloc, not the vkCreateSemaphore passed alloc
-    */
-   vk_free(alloc, feedback_src);
-}
-
-static void
-vn_timeline_semaphore_feedback_fini(struct vn_device *dev,
-                                    struct vn_semaphore *sem)
+vn_semaphore_feedback_fini(struct vn_device *dev, struct vn_semaphore *sem)
 {
    if (!sem->feedback.slot)
       return;
 
-   list_for_each_entry_safe(struct vn_feedback_src, feedback_src,
-                            &sem->feedback.free_src_list, head) {
-      vn_timeline_semaphore_feedback_free(dev, feedback_src);
-   }
+   list_for_each_entry_safe(struct vn_semaphore_feedback_cmd, sfb_cmd,
+                            &sem->feedback.free_cmds, head)
+      vn_semaphore_feedback_cmd_free(dev, sfb_cmd);
 
-   list_for_each_entry_safe(struct vn_feedback_src, feedback_src,
-                            &sem->feedback.pending_src_list, head) {
-      vn_timeline_semaphore_feedback_free(dev, feedback_src);
-   }
+   list_for_each_entry_safe(struct vn_semaphore_feedback_cmd, sfb_cmd,
+                            &sem->feedback.pending_cmds, head)
+      vn_semaphore_feedback_cmd_free(dev, sfb_cmd);
 
-   simple_mtx_destroy(&sem->feedback.src_lists_mtx);
-   simple_mtx_destroy(&sem->feedback.async_wait_mtx);
+   simple_mtx_destroy(&sem->feedback.cmd_mtx);
+   simple_mtx_destroy(&sem->feedback.counter_mtx);
 
    vn_feedback_pool_free(&dev->feedback_pool, sem->feedback.slot);
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_CreateSemaphore(VkDevice device,
                    const VkSemaphoreCreateInfo *pCreateInfo,
                    const VkAllocationCallbacks *pAllocator,
@@ -2074,7 +2149,7 @@ vn_CreateSemaphore(VkDevice device,
    VN_TRACE_FUNC();
    struct vn_device *dev = vn_device_from_handle(device);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    struct vn_semaphore *sem = vk_zalloc(alloc, sizeof(*sem), VN_DEFAULT_ALIGN,
                                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -2102,8 +2177,7 @@ vn_CreateSemaphore(VkDevice device,
       goto out_object_base_fini;
 
    if (sem->type == VK_SEMAPHORE_TYPE_TIMELINE) {
-      result =
-         vn_timeline_semaphore_feedback_init(dev, sem, initial_val, alloc);
+      result = vn_semaphore_feedback_init(dev, sem, initial_val, alloc);
       if (result != VK_SUCCESS)
          goto out_payloads_fini;
    }
@@ -2126,7 +2200,7 @@ out_object_base_fini:
    return vn_error(dev->instance, result);
 }
 
-void
+VKAPI_ATTR void VKAPI_CALL
 vn_DestroySemaphore(VkDevice device,
                     VkSemaphore semaphore,
                     const VkAllocationCallbacks *pAllocator)
@@ -2135,7 +2209,7 @@ vn_DestroySemaphore(VkDevice device,
    struct vn_device *dev = vn_device_from_handle(device);
    struct vn_semaphore *sem = vn_semaphore_from_handle(semaphore);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    if (!sem)
       return;
@@ -2143,7 +2217,7 @@ vn_DestroySemaphore(VkDevice device,
    vn_async_vkDestroySemaphore(dev->primary_ring, device, semaphore, NULL);
 
    if (sem->type == VK_SEMAPHORE_TYPE_TIMELINE)
-      vn_timeline_semaphore_feedback_fini(dev, sem);
+      vn_semaphore_feedback_fini(dev, sem);
 
    vn_sync_payload_release(dev, &sem->permanent);
    vn_sync_payload_release(dev, &sem->temporary);
@@ -2152,23 +2226,29 @@ vn_DestroySemaphore(VkDevice device,
    vk_free(alloc, sem);
 }
 
-VkResult
-vn_GetSemaphoreCounterValue(VkDevice device,
-                            VkSemaphore semaphore,
-                            uint64_t *pValue)
+static VkResult
+vn_get_semaphore_counter_value(VkDevice dev_handle,
+                               VkSemaphore sem_handle,
+                               struct vn_relax_state *relax_state,
+                               uint64_t *out_value)
 {
-   struct vn_device *dev = vn_device_from_handle(device);
-   struct vn_semaphore *sem = vn_semaphore_from_handle(semaphore);
+   struct vn_device *dev = vn_device_from_handle(dev_handle);
+   struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
    ASSERTED struct vn_sync_payload *payload = sem->payload;
+   bool check_device_lost = false;
 
    assert(payload->type == VN_SYNC_TYPE_DEVICE_ONLY);
 
-   if (sem->feedback.slot) {
-      simple_mtx_lock(&sem->feedback.async_wait_mtx);
+   if (sem->feedback.pollable) {
+      assert(sem->feedback.slot);
 
-      *pValue = vn_feedback_get_counter(sem->feedback.slot);
-
-      if (sem->feedback.signaled_counter < *pValue) {
+      /* If we are here when feedback is suspended, signaled_counter has been
+       * updated to the suspended counter value which must be greater than the
+       * feedback counter read from the feedback slot.
+       */
+      simple_mtx_lock(&sem->feedback.counter_mtx);
+      uint64_t counter = vn_feedback_get_counter(sem->feedback.slot);
+      if (sem->feedback.signaled_counter < counter) {
          /* When the timeline semaphore feedback slot gets signaled, the real
           * semaphore signal operation follows after but the signaling isr can
           * be deferred or preempted. To avoid racing, we let the renderer
@@ -2189,24 +2269,96 @@ vn_GetSemaphoreCounterValue(VkDevice device,
             .pNext = NULL,
             .flags = 0,
             .semaphoreCount = 1,
-            .pSemaphores = &semaphore,
-            .pValues = pValue,
+            .pSemaphores = &sem_handle,
+            .pValues = &counter,
          };
 
-         vn_async_vkWaitSemaphores(dev->primary_ring, device, &wait_info,
+         vn_async_vkWaitSemaphores(dev->primary_ring, dev_handle, &wait_info,
                                    UINT64_MAX);
-         sem->feedback.signaled_counter = *pValue;
-      }
-      simple_mtx_unlock(&sem->feedback.async_wait_mtx);
 
-      return VK_SUCCESS;
+         /* search pending cmds for already signaled values */
+         simple_mtx_lock(&sem->feedback.cmd_mtx);
+         list_for_each_entry_safe(struct vn_semaphore_feedback_cmd, sfb_cmd,
+                                  &sem->feedback.pending_cmds, head) {
+            if (counter >= vn_feedback_get_counter(sfb_cmd->src_slot)) {
+               /* avoid over-caching more than normal runtime usage */
+               if (sem->feedback.free_cmd_count > 5) {
+                  list_del(&sfb_cmd->head);
+                  vn_semaphore_feedback_cmd_free(dev, sfb_cmd);
+               } else {
+                  list_move_to(&sfb_cmd->head, &sem->feedback.free_cmds);
+                  sem->feedback.free_cmd_count++;
+               }
+            }
+         }
+         simple_mtx_unlock(&sem->feedback.cmd_mtx);
+
+         sem->feedback.signaled_counter = counter;
+      } else if (relax_state && vn_relax_warn(relax_state)) {
+         /* upon vn_relax warn order and when sfb doesn't progress */
+         check_device_lost = true;
+      }
+
+      /* vn_SignalSemaphore writes the sfb signaled_counter without updating
+       * the slot. So the semaphore counter query here must consider both.
+       */
+      counter = MAX2(counter, sem->feedback.signaled_counter);
+      simple_mtx_unlock(&sem->feedback.counter_mtx);
+
+      if (check_device_lost) {
+         /* Emit a synchronous vkGetSemaphoreCounterValue to catch renderer
+          * device lost without tangling with sfb internals.
+          */
+         uint64_t tmp;
+         VkResult result = vn_call_vkGetSemaphoreCounterValue(
+            dev->primary_ring, dev_handle, sem_handle, &tmp);
+         if (result == VK_ERROR_DEVICE_LOST) {
+            vn_log(dev->instance, "aborting on sfb device lost");
+            abort();
+         }
+         if (result != VK_SUCCESS)
+            return result;
+      }
+
+      *out_value = counter;
    } else {
-      return vn_call_vkGetSemaphoreCounterValue(dev->primary_ring, device,
-                                                semaphore, pValue);
+      VkResult result = vn_call_vkGetSemaphoreCounterValue(
+         dev->primary_ring, dev_handle, sem_handle, out_value);
+      if (result != VK_SUCCESS)
+         return result;
+
+      if (sem->feedback.slot) {
+         /* Keep suspended feedback slot counter up to date so that counter
+          * query won't go backwards when feedback gets resumed.
+          *
+          * Keep suspended_counter up to date so that the feedback slot counter
+          * won't go backwards. e.g. multiple threads querying when suspended
+          */
+         simple_mtx_lock(&sem->feedback.counter_mtx);
+         if (*out_value >= sem->feedback.suspended_counter) {
+            vn_feedback_set_counter(sem->feedback.slot, *out_value);
+            sem->feedback.suspended_counter = *out_value;
+            sem->feedback.pollable = true;
+         }
+         simple_mtx_unlock(&sem->feedback.counter_mtx);
+      }
    }
+
+   return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
+vn_GetSemaphoreCounterValue(VkDevice device,
+                            VkSemaphore semaphore,
+                            uint64_t *pValue)
+{
+   struct vn_device *dev = vn_device_from_handle(device);
+   VkResult result =
+      vn_get_semaphore_counter_value(device, semaphore, NULL, pValue);
+   return vn_result(dev->instance, result);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
 {
    VN_TRACE_FUNC();
@@ -2214,22 +2366,23 @@ vn_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
    struct vn_semaphore *sem =
       vn_semaphore_from_handle(pSignalInfo->semaphore);
 
-   /* TODO if the semaphore is shared-by-ref, this needs to be synchronous */
-   if (false)
-      vn_call_vkSignalSemaphore(dev->primary_ring, device, pSignalInfo);
-   else
-      vn_async_vkSignalSemaphore(dev->primary_ring, device, pSignalInfo);
+   vn_async_vkSignalSemaphore(dev->primary_ring, device, pSignalInfo);
 
    if (sem->feedback.slot) {
-      simple_mtx_lock(&sem->feedback.async_wait_mtx);
+      /* Must not update the sfb dst slot here because there's no followed
+       * submission to flush the cache (implicit sync guarantee) before the
+       * pending sfb cmd to update the slot. Otherwise, the slot update can be
+       * written by the racy update here.
+       */
+      simple_mtx_lock(&sem->feedback.counter_mtx);
 
-      vn_feedback_set_counter(sem->feedback.slot, pSignalInfo->value);
       /* Update async counters. Since we're signaling, we're aligned with
        * the renderer.
        */
       sem->feedback.signaled_counter = pSignalInfo->value;
+      sem->feedback.pollable = true;
 
-      simple_mtx_unlock(&sem->feedback.async_wait_mtx);
+      simple_mtx_unlock(&sem->feedback.counter_mtx);
    }
 
    return VK_SUCCESS;
@@ -2239,12 +2392,13 @@ static VkResult
 vn_find_first_signaled_semaphore(VkDevice device,
                                  const VkSemaphore *semaphores,
                                  const uint64_t *values,
-                                 uint32_t count)
+                                 uint32_t count,
+                                 struct vn_relax_state *relax_state)
 {
    for (uint32_t i = 0; i < count; i++) {
       uint64_t val = 0;
-      VkResult result =
-         vn_GetSemaphoreCounterValue(device, semaphores[i], &val);
+      VkResult result = vn_get_semaphore_counter_value(device, semaphores[i],
+                                                       relax_state, &val);
       if (result != VK_SUCCESS || val >= values[i])
          return result;
    }
@@ -2255,13 +2409,14 @@ static VkResult
 vn_remove_signaled_semaphores(VkDevice device,
                               VkSemaphore *semaphores,
                               uint64_t *values,
-                              uint32_t *count)
+                              uint32_t *count,
+                              struct vn_relax_state *relax_state)
 {
    uint32_t cur = 0;
    for (uint32_t i = 0; i < *count; i++) {
       uint64_t val = 0;
-      VkResult result =
-         vn_GetSemaphoreCounterValue(device, semaphores[i], &val);
+      VkResult result = vn_get_semaphore_counter_value(device, semaphores[i],
+                                                       relax_state, &val);
       if (result != VK_SUCCESS)
          return result;
       if (val < values[i])
@@ -2272,56 +2427,43 @@ vn_remove_signaled_semaphores(VkDevice device,
    return cur ? VK_NOT_READY : VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_WaitSemaphores(VkDevice device,
                   const VkSemaphoreWaitInfo *pWaitInfo,
                   uint64_t timeout)
 {
    VN_TRACE_FUNC();
    struct vn_device *dev = vn_device_from_handle(device);
-   const VkAllocationCallbacks *alloc = &dev->base.base.alloc;
 
    const int64_t abs_timeout = os_time_get_absolute_timeout(timeout);
    VkResult result = VK_NOT_READY;
    if (pWaitInfo->semaphoreCount > 1 &&
        !(pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT)) {
       uint32_t semaphore_count = pWaitInfo->semaphoreCount;
-      VkSemaphore local_semaphores[8];
-      uint64_t local_values[8];
-      VkSemaphore *semaphores = local_semaphores;
-      uint64_t *values = local_values;
-      if (semaphore_count > ARRAY_SIZE(local_semaphores)) {
-         semaphores = vk_alloc(
-            alloc, (sizeof(*semaphores) + sizeof(*values)) * semaphore_count,
-            VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-         if (!semaphores)
-            return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-         values = (uint64_t *)&semaphores[semaphore_count];
-      }
-      memcpy(semaphores, pWaitInfo->pSemaphores,
-             sizeof(*semaphores) * semaphore_count);
-      memcpy(values, pWaitInfo->pValues, sizeof(*values) * semaphore_count);
+      STACK_ARRAY(VkSemaphore, semaphores, semaphore_count);
+      STACK_ARRAY(uint64_t, values, semaphore_count);
+      typed_memcpy(semaphores, pWaitInfo->pSemaphores, semaphore_count);
+      typed_memcpy(values, pWaitInfo->pValues, semaphore_count);
 
       struct vn_relax_state relax_state =
-         vn_relax_init(dev->instance, "client");
+         vn_relax_init(dev->instance, VN_RELAX_REASON_SEMAPHORE);
       while (result == VK_NOT_READY) {
-         result = vn_remove_signaled_semaphores(device, semaphores, values,
-                                                &semaphore_count);
+         result = vn_remove_signaled_semaphores(
+            device, semaphores, values, &semaphore_count, &relax_state);
          result =
             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
       }
       vn_relax_fini(&relax_state);
 
-      if (semaphores != local_semaphores)
-         vk_free(alloc, semaphores);
+      STACK_ARRAY_FINISH(semaphores);
+      STACK_ARRAY_FINISH(values);
    } else {
       struct vn_relax_state relax_state =
-         vn_relax_init(dev->instance, "client");
+         vn_relax_init(dev->instance, VN_RELAX_REASON_SEMAPHORE);
       while (result == VK_NOT_READY) {
          result = vn_find_first_signaled_semaphore(
             device, pWaitInfo->pSemaphores, pWaitInfo->pValues,
-            pWaitInfo->semaphoreCount);
+            pWaitInfo->semaphoreCount, &relax_state);
          result =
             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
       }
@@ -2331,7 +2473,7 @@ vn_WaitSemaphores(VkDevice device,
    return vn_result(dev->instance, result);
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_ImportSemaphoreFdKHR(
    VkDevice device, const VkImportSemaphoreFdInfoKHR *pImportSemaphoreFdInfo)
 {
@@ -2358,7 +2500,7 @@ vn_ImportSemaphoreFdKHR(
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_GetSemaphoreFdKHR(VkDevice device,
                      const VkSemaphoreGetFdInfoKHR *pGetFdInfo,
                      int *pFd)
@@ -2372,7 +2514,6 @@ vn_GetSemaphoreFdKHR(VkDevice device,
 
    assert(sync_file);
    assert(dev->physical_device->renderer_sync_fd.semaphore_exportable);
-   assert(dev->physical_device->renderer_sync_fd.semaphore_importable);
 
    int fd = -1;
    if (payload->type == VN_SYNC_TYPE_DEVICE_ONLY) {
@@ -2380,10 +2521,7 @@ vn_GetSemaphoreFdKHR(VkDevice device,
       if (result != VK_SUCCESS)
          return vn_error(dev->instance, result);
 
-#ifdef VN_USE_WSI_PLATFORM
-      if (!dev->renderer->info.has_implicit_fencing)
-         sync_wait(fd, -1);
-#endif
+      vn_wsi_sync_wait(dev, fd);
    } else {
       assert(payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD);
 
@@ -2392,26 +2530,11 @@ vn_GetSemaphoreFdKHR(VkDevice device,
       payload->fd = -1;
    }
 
-   /* When payload->type is VN_SYNC_TYPE_IMPORTED_SYNC_FD, the current
-    * payload is from a prior temporary sync_fd import. The permanent
-    * payload of the sempahore might be in signaled state. So we do an
-    * import here to ensure later wait operation is legit. With resourceId
-    * 0, renderer does a signaled sync_fd -1 payload import on the host
-    * semaphore.
-    */
-   if (payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD) {
-      const VkImportSemaphoreResourceInfoMESA res_info = {
-         .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_RESOURCE_INFO_MESA,
-         .semaphore = pGetFdInfo->semaphore,
-         .resourceId = 0,
-      };
-      vn_async_vkImportSemaphoreResourceMESA(dev->primary_ring, device,
-                                             &res_info);
+   /* no need to wait for renderer side semaphore for imported sync */
+   if (payload->type != VN_SYNC_TYPE_IMPORTED_SYNC_FD) {
+      vn_async_vkWaitSemaphoreResourceMESA(dev->primary_ring, device,
+                                           pGetFdInfo->semaphore);
    }
-
-   /* perform wait operation on the host semaphore */
-   vn_async_vkWaitSemaphoreResourceMESA(dev->primary_ring, device,
-                                        pGetFdInfo->semaphore);
 
    vn_sync_payload_release(dev, &sem->temporary);
    sem->payload = &sem->permanent;
@@ -2449,7 +2572,7 @@ vn_event_feedback_fini(struct vn_device *dev, struct vn_event *ev)
       vn_feedback_pool_free(&dev->feedback_pool, ev->feedback_slot);
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_CreateEvent(VkDevice device,
                const VkEventCreateInfo *pCreateInfo,
                const VkAllocationCallbacks *pAllocator,
@@ -2458,7 +2581,7 @@ vn_CreateEvent(VkDevice device,
    VN_TRACE_FUNC();
    struct vn_device *dev = vn_device_from_handle(device);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    struct vn_event *ev = vk_zalloc(alloc, sizeof(*ev), VN_DEFAULT_ALIGN,
                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -2483,7 +2606,7 @@ vn_CreateEvent(VkDevice device,
    return VK_SUCCESS;
 }
 
-void
+VKAPI_ATTR void VKAPI_CALL
 vn_DestroyEvent(VkDevice device,
                 VkEvent event,
                 const VkAllocationCallbacks *pAllocator)
@@ -2492,7 +2615,7 @@ vn_DestroyEvent(VkDevice device,
    struct vn_device *dev = vn_device_from_handle(device);
    struct vn_event *ev = vn_event_from_handle(event);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    if (!ev)
       return;
@@ -2505,7 +2628,7 @@ vn_DestroyEvent(VkDevice device,
    vk_free(alloc, ev);
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_GetEventStatus(VkDevice device, VkEvent event)
 {
    VN_TRACE_FUNC();
@@ -2521,7 +2644,7 @@ vn_GetEventStatus(VkDevice device, VkEvent event)
    return vn_result(dev->instance, result);
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_SetEvent(VkDevice device, VkEvent event)
 {
    VN_TRACE_FUNC();
@@ -2540,7 +2663,7 @@ vn_SetEvent(VkDevice device, VkEvent event)
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_ResetEvent(VkDevice device, VkEvent event)
 {
    VN_TRACE_FUNC();

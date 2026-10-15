@@ -93,15 +93,10 @@ main(int argc, char *argv[])
    }
 
    /* Force metric loading. */
-   intel_debug |= DEBUG_NO_OACONFIG;
+   BITSET_SET(intel_debug, DEBUG_NO_OACONFIG);
 
    struct intel_perf_config *perf_cfg = intel_perf_new(NULL);
    intel_perf_init_metrics(perf_cfg, &devinfo, -1, true, true);
-
-   if (!perf_cfg->i915_query_supported) {
-      fprintf(stderr, "No supported queries for platform.\n");
-      return EXIT_FAILURE;
-   }
 
    if (print_metric) {
       bool found = false;
@@ -133,5 +128,6 @@ main(int argc, char *argv[])
       }
    }
 
+   intel_perf_free(perf_cfg);
    return EXIT_SUCCESS;
 }

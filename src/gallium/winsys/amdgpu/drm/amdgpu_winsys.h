@@ -9,26 +9,38 @@
 #define AMDGPU_WINSYS_H
 
 #include "pipebuffer/pb_cache.h"
-#include "pipebuffer/pb_slab.h"
+#include "util/pb_slab.h"
 #include "winsys/radeon_winsys.h"
 #include "util/simple_mtx.h"
 #include "util/u_queue.h"
-#include <amdgpu.h>
+#include "ac_linux_drm.h"
+#include "amdgpu_userq.h"
 
 struct amdgpu_cs;
 
 /* DRM file descriptors, file descriptions and buffer sharing.
  *
- * amdgpu_device_initialize first argument is a file descriptor (fd)
- * representing a specific GPU.
- * If a fd is duplicated using os_dupfd_cloexec,
- * the file description will remain the same (os_same_file_description will
- * return 0).
- * But if the same device is re-opened, the fd and the file description will
- * be different.
+ * amdgpu_device_initialize() creates one amdgpu_device_handle for one
+ * gpu. It does this by getting sysfs path(eg /dev/dri/cardxx) for the fd.
+ * It uses the sysfs path to return the amdgpu_device_handle if already created
+ * or to create new one.
+ *
+ * Thus amdgpu_device_handle's fd will be from the first time the gpu
+ * was initialized by amdgpu_device_initialize().
+ *
+ * KMS/GEM buffer handles are specific to a DRM file description. i.e. the
+ * same handle value may refer to different underlying BOs in different
+ * DRM file descriptions even for the same gpu. The
+ * https://en.wikipedia.org/wiki/File:File_table_and_inode_table.svg diagram shows
+ * the file descriptors and its relation to file descriptions in the file table.
+ *
+ * The fd's are considered different if the fd's are obtained using open()
+ * function. The fd's that are duplicates(using dup() or fcntl F_DUPFD) of
+ * open fd, all will be same when compared with os_same_file_description()
+ * function which uses kcmp system call.
  *
  * amdgpu_screen_winsys's fd tracks the file description which was
- * given to amdgpu_winsys_create. This is the fd used by the application
+ * given to amdgpu_winsys_create(). This is the fd used by the application
  * using the driver and may be used in other ioctl (eg: drmModeAddFB)
  *
  * amdgpu_winsys's fd is the file description used to initialize the
@@ -37,17 +49,52 @@ struct amdgpu_cs;
  * The 2 fds can be different, even in systems with a single GPU, eg: if
  * radv is initialized before radeonsi.
  *
- * This fd tracking is useful for buffer sharing because KMS/GEM handles are
- * specific to a DRM file description, i.e. the same handle value may refer
- * to different underlying BOs in different DRM file descriptions.
- * As an example, if an app wants to use drmModeAddFB it'll need a KMS handle
- * valid for its fd (== amdgpu_screen_winsys::fd).
- * If both fds are identical, there's nothing to do: bo->u.real.kms_handle
- * can be used directly (see amdgpu_bo_get_handle).
- * If they're different, the BO has to be exported from the device fd as
- * a dma-buf, then imported from the app fd as a KMS handle.
+ * This fd tracking is useful for buffer sharing. As an example, if an app
+ * wants to use drmModeAddFB it'll need a KMS handle valid for its
+ * fd (== amdgpu_screen_winsys::fd). If both fds are identical, there's
+ * nothing to do: bo->u.real.kms_handle can be used directly
+ * (see amdgpu_bo_get_handle). If they're different, the BO has to be exported
+ * from the device fd as a dma-buf, then imported to the app fd to get the
+ * KMS handle of the buffer for that app fd.
+ *
+ * Examples:
+ * 1) OpenGL, then VAAPI:
+ *    OpenGL                             | VAAPI (same device, != file description)
+ *    -----------------------------------│-----------------------------------------
+ *    fd = 5 (/dev/dri/renderD128)       │fd = 9 (/dev/dri/renderD128')
+ *          │                            │       │
+ *     device_handle = 0xffff0250        │ device_handle = 0xffff0250 (fd=5, re-used)
+ *          │                            │       │
+ *    amdgpu_screen_winsys = 0xffff0120  │amdgpu_winsys = 0xffff0470  ◄─────────────┐
+ *          │   ├─ fd = dup(5) = 6       │       │   └─ sws_list = 0xffff0120       │
+ *          │   └─ aws = 0xffff0470 ◄──┐ │       │                 0xffff0640 ◄───┐ │
+ *          │                          │ │amdgpu_screen_winsys = 0xffff0640 ──────┘ │
+ *    amdgpu_winsys = 0xffff0470    ───┘ │           └─ fd = dup(9) = 10            │
+ *          │   ├─ dev = 0xffff0250      │                                          │
+ *          │   ├─ sws_list = 0xffff0120 │                                          │
+ *          │   └─ fd = 6                │                                          │
+ *    dev_tab(0xffff0250) = 0xffff0470 ──│──────────────────────────────────────────┘
+ *
+ * 2) Vulkan (fd=5) then OpenGL (same device, != file description):
+ *    -----------------------------
+ *    fd = 9 (/dev/dri/renderD128)
+ *           │
+ *     device_handle = 0xffff0250 (fd=5, re-used)
+ *           │
+ *    amdgpu_screen_winsys = 0xffff0740
+ *           │   ├─ fd = dup(9) = 10
+ *           │   └─ aws = 0xffff0940 ◄───┐
+ *    amdgpu_winsys = 0xffff0940 ────────┘
+ *           │   ├─ dev = 0xffff0250
+ *           │   ├─ sws_list = 0xffff0740
+ *           │   └─ fd = 5
+ *    dev_tab(0xffff0250) = 0xffff0940
  */
 
+/* One struct amdgpu_screen_winsys is created in amdgpu_winsys_create() for one
+ * fd. For fd's that are same (read above description for same if condition),
+ * already created amdgpu_screen_winsys will be returned.
+ */
 struct amdgpu_screen_winsys {
    struct radeon_winsys base;
    struct amdgpu_winsys *aws;
@@ -68,15 +115,28 @@ struct amdgpu_screen_winsys {
  */
 #define AMDGPU_FENCE_RING_SIZE 32
 
-/* The maximum number of queues that can be present. */
-#define AMDGPU_MAX_QUEUES 6
+/* Queues using the fence ring. */
+enum amdgpu_queue_index {
+   AMDGPU_QUEUE_GFX,
+   AMDGPU_QUEUE_GFX_HIGH_PRIO,
+   AMDGPU_QUEUE_COMPUTE,
+   AMDGPU_QUEUE_SDMA,
+   AMDGPU_MAX_QUEUES,
+
+   AMDGPU_QUEUE_USES_ALT_FENCE = INT_MAX,
+};
+
+extern char amdgpu_userq_str[AMDGPU_MAX_QUEUES][8];
 
 /* This can use any integer type because the logic handles integer wraparounds robustly, but
  * uint8_t wraps around so quickly that some BOs might never become idle because we don't
  * remove idle fences from BOs, so they become "busy" again after a queue sequence number wraps
  * around and they may stay "busy" in pb_cache long enough that we run out of memory.
+ *
+ * High FPS applications also wrap around uint16_t so quickly that 32-bit address space allocations
+ * aren't deallocated soon enough and we run out.
  */
-typedef uint16_t uint_seq_no;
+typedef uint32_t uint_seq_no;
 
 struct amdgpu_queue {
    /* Ring buffer of fences.
@@ -120,6 +180,8 @@ struct amdgpu_queue {
 
    /* The last context using this queue. */
    struct amdgpu_ctx *last_ctx;
+
+   struct amdgpu_userq userq;
 };
 
 /* This is part of every BO. */
@@ -139,6 +201,7 @@ struct amdgpu_seq_no_fences {
 /* valid_fence_mask should have 1 bit for each queue. */
 static_assert(sizeof(((struct amdgpu_seq_no_fences*)NULL)->valid_fence_mask) * 8 >= AMDGPU_MAX_QUEUES, "");
 
+/* One struct amdgpu_winsys is created for one gpu in amdgpu_winsys_create(). */
 struct amdgpu_winsys {
    struct pipe_reference reference;
    /* See comment above */
@@ -146,20 +209,22 @@ struct amdgpu_winsys {
 
    /* Protected by bo_fence_lock. */
    struct amdgpu_queue queues[AMDGPU_MAX_QUEUES];
+   pthread_t userq_job_log_thread;
+   bool userq_job_log; /* enable userq job log thread */
 
    struct pb_cache bo_cache;
    struct pb_slabs bo_slabs;  /* Slab allocator. */
 
-   amdgpu_device_handle dev;
+   ac_drm_device *dev;
 
    simple_mtx_t bo_fence_lock;
+   simple_mtx_t stats_lock;
 
    int num_cs; /* The number of command streams created. */
-   uint32_t surf_index_color;
-   uint32_t surf_index_fmask;
    uint32_t next_bo_unique_id;
    uint64_t allocated_vram;
    uint64_t allocated_gtt;
+   uint32_t allocated_oa;
    uint64_t mapped_vram;
    uint64_t mapped_gtt;
    uint64_t slab_wasted_vram;
@@ -182,7 +247,7 @@ struct amdgpu_winsys {
    bool noop_cs;
    bool reserve_vmid;
    bool zero_all_vram_allocs;
-#if DEBUG
+#if MESA_DEBUG
    bool debug_all_bos;
 
    /* List of all allocated buffers */
@@ -202,10 +267,20 @@ struct amdgpu_winsys {
    struct hash_table *bo_export_table;
    simple_mtx_t bo_export_table_lock;
 
-   /* Since most winsys functions require struct radeon_winsys *, dummy_ws.base is used
+   /* Since most winsys functions require struct radeon_winsys *, dummy_sws.base is used
     * for invoking them because sws_list can be NULL.
     */
-   struct amdgpu_screen_winsys dummy_ws;
+   struct amdgpu_screen_winsys dummy_sws;
+
+   /*
+    * In case of userqueue, mesa should ensure that VM page tables are available
+    * when jobs are executed. For this, VM ioctl now outputs timeline syncobj.
+    * This timeline syncobj output will be used as one of the dependency
+    * fence in userqueue wait ioctl.
+    */
+   uint32_t vm_timeline_syncobj;
+   uint64_t vm_timeline_seq_num;
+   simple_mtx_t vm_ioctl_lock;
 };
 
 static inline struct amdgpu_screen_winsys *
@@ -220,6 +295,6 @@ amdgpu_winsys(struct radeon_winsys *base)
    return amdgpu_screen_winsys(base)->aws;
 }
 
-void amdgpu_surface_init_functions(struct amdgpu_screen_winsys *ws);
+void amdgpu_surface_init_functions(struct amdgpu_screen_winsys *sws);
 
 #endif

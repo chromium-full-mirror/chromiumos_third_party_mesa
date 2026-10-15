@@ -24,6 +24,11 @@
 #ifndef V3DV_BO_H
 #define V3DV_BO_H
 
+#include <stdbool.h>
+#include <stdint.h>
+#include <time.h>
+#include "util/list.h"
+
 struct v3dv_device;
 
 struct v3dv_bo {
@@ -38,6 +43,11 @@ struct v3dv_bo {
    void *map;
 
    const char *name;
+
+   /* In a CL where a BRANCH has been emitted, the offset of the BRANCH
+    * instruction in the BO.
+    */
+   uint32_t cl_branch_offset;
 
    /** Entry in the linked list of buffers freed, by age. */
    struct list_head time_list;

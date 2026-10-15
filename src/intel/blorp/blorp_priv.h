@@ -28,13 +28,46 @@
 
 #include "common/intel_measure.h"
 #include "compiler/nir/nir.h"
-#include "compiler/brw_compiler.h"
 
 #include "blorp.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+
+#define BLORP_INLINE_PARAM_THREAD_GROUP_ID_Z_DIMENSION (0)
+
+void blorp_init(struct blorp_context *blorp, void *driver_ctx,
+                struct isl_device *isl_dev, const struct blorp_config *config);
+
+struct blorp_compiler {
+   const struct brw_compiler *brw;
+   const struct elk_compiler *elk;
+
+   const nir_shader_compiler_options *(*nir_options)(struct blorp_context *blorp,
+                                                     mesa_shader_stage stage);
+
+   struct blorp_program (*compile_fs)(struct blorp_context *blorp, void *mem_ctx,
+                                      struct nir_shader *nir,
+                                      bool multisample_fbo,
+                                      bool is_fast_clear,
+                                      bool use_repclear,
+                                      const void *key, uint32_t key_size);
+   struct blorp_program (*compile_vs)(struct blorp_context *blorp, void *mem_ctx,
+                                      struct nir_shader *nir,
+                                      const void *key, uint32_t key_size);
+
+   struct blorp_program (*compile_cs)(struct blorp_context *blorp, void *mem_ctx,
+                                      struct nir_shader *nir,
+                                      const void *key, uint32_t key_size);
+
+   bool (*ensure_sf_program)(struct blorp_batch *batch,
+                             struct blorp_params *params);
+
+   bool (*params_get_layer_offset_vs)(struct blorp_batch *batch,
+                                      struct blorp_params *params);
+};
 
 /**
  * Binding table indices used by BLORP.
@@ -47,7 +80,7 @@ enum {
 
 #define BLORP_SAMPLER_INDEX 0
 
-struct brw_blorp_surface_info
+struct blorp_surface_info
 {
    bool enabled;
 
@@ -57,9 +90,11 @@ struct brw_blorp_surface_info
    struct isl_surf aux_surf;
    struct blorp_address aux_addr;
    enum isl_aux_usage aux_usage;
+   enum isl_format aux_format;
 
    union isl_color_value clear_color;
    struct blorp_address clear_color_addr;
+   bool has_replicated_pixel;
 
    struct isl_view view;
 
@@ -70,31 +105,31 @@ struct brw_blorp_surface_info
 };
 
 void
-brw_blorp_surface_info_init(struct blorp_batch *batch,
-                            struct brw_blorp_surface_info *info,
-                            const struct blorp_surf *surf,
-                            unsigned int level, float layer,
-                            enum isl_format format, bool is_dest);
+blorp_surface_info_init(struct blorp_batch *batch,
+                        struct blorp_surface_info *info,
+                        const struct blorp_surf *surf,
+                        unsigned int level, float layer,
+                        enum isl_format format, bool is_dest);
 void
 blorp_surf_convert_to_single_slice(const struct isl_device *isl_dev,
-                                   struct brw_blorp_surface_info *info);
+                                   struct blorp_surface_info *info);
 void
 surf_fake_rgb_with_red(const struct isl_device *isl_dev,
-                       struct brw_blorp_surface_info *info);
+                       struct blorp_surface_info *info);
 void
 blorp_surf_convert_to_uncompressed(const struct isl_device *isl_dev,
-                                   struct brw_blorp_surface_info *info,
+                                   struct blorp_surface_info *info,
                                    uint32_t *x, uint32_t *y,
                                    uint32_t *width, uint32_t *height);
 void
 blorp_surf_fake_interleaved_msaa(const struct isl_device *isl_dev,
-                                 struct brw_blorp_surface_info *info);
+                                 struct blorp_surface_info *info);
 void
 blorp_surf_retile_w_to_y(const struct isl_device *isl_dev,
-                         struct brw_blorp_surface_info *info);
+                         struct blorp_surface_info *info);
 
 
-struct brw_blorp_coord_transform
+struct blorp_coord_transform
 {
    float multiplier;
    float offset;
@@ -110,7 +145,7 @@ struct brw_blorp_coord_transform
  *
  * See blorp_check_in_bounds().
  */
-struct brw_blorp_bounds_rect
+struct blorp_bounds_rect
 {
    uint32_t x0;
    uint32_t x1;
@@ -122,7 +157,7 @@ struct brw_blorp_bounds_rect
  * Grid needed for blended and scaled blits of integer formats, see
  * blorp_nir_manual_blend_bilinear().
  */
-struct brw_blorp_rect_grid
+struct blorp_rect_grid
 {
    float x1;
    float y1;
@@ -134,13 +169,12 @@ struct blorp_surf_offset {
    uint32_t y;
 };
 
-struct brw_blorp_wm_inputs
+/* Parameters used in blorp_blit.c. */
+struct blorp_wm_inputs_blit
 {
-   uint32_t clear_color[4];
-
-   struct brw_blorp_bounds_rect bounds_rect;
-   struct brw_blorp_rect_grid rect_grid;
-   struct brw_blorp_coord_transform coord_transform[2];
+   struct blorp_bounds_rect bounds_rect;
+   struct blorp_rect_grid rect_grid;
+   struct blorp_coord_transform coord_transform[2];
 
    struct blorp_surf_offset src_offset;
    struct blorp_surf_offset dst_offset;
@@ -152,11 +186,25 @@ struct brw_blorp_wm_inputs
     * for which the setting has no effect. Use the z-coordinate instead.
     */
    float src_z;
+};
+
+/* Parameters used in blorp_clear.c. */
+struct blorp_wm_inputs_clear {
+   uint32_t clear_color[4];
+   struct blorp_bounds_rect bounds_rect;
+};
+
+struct blorp_wm_inputs
+{
+   union {
+      struct blorp_wm_inputs_blit blit;
+      struct blorp_wm_inputs_clear clear;
+   };
 
    /* Note: Pad out to an integral number of registers when extending, but
     * make sure subgroup_id is the last 32-bit item.
     */
-   /* uint32_t pad[?]; */
+   uint32_t pad[4];
    uint32_t subgroup_id;
 };
 
@@ -183,26 +231,13 @@ blorp_create_nir_input(struct nir_shader *nir,
 
 #define BLORP_CREATE_NIR_INPUT(shader, name, type) \
    blorp_create_nir_input((shader), #name, (type), \
-                          offsetof(struct brw_blorp_wm_inputs, name))
+                          offsetof(struct blorp_wm_inputs, name))
 
 struct blorp_vs_inputs {
    uint32_t base_layer;
    uint32_t _instance_id; /* Set in hardware by SGVS */
    uint32_t pad[2];
 };
-
-static inline unsigned
-brw_blorp_get_urb_length(const struct brw_wm_prog_data *prog_data)
-{
-   if (prog_data == NULL)
-      return 1;
-
-   /* From the BSpec: 3D Pipeline - Strips and Fans - 3DSTATE_SBE
-    *
-    * read_length = ceiling((max_source_attr+1)/2)
-    */
-   return MAX2((prog_data->num_varying_inputs + 1) / 2, 1);
-}
 
 enum blorp_shader_type {
    BLORP_SHADER_TYPE_COPY,
@@ -221,39 +256,49 @@ enum blorp_shader_pipeline {
 struct blorp_params
 {
    enum blorp_op op;
+
    uint32_t x0;
    uint32_t y0;
    uint32_t x1;
    uint32_t y1;
    float z;
+
+   struct blorp_surface_info src;
+   struct blorp_surface_info dst;
+   struct blorp_surface_info depth;
+   struct blorp_surface_info stencil;
+
+   uint32_t depth_format;
    uint8_t stencil_mask;
    uint8_t stencil_ref;
-   struct brw_blorp_surface_info depth;
-   struct brw_blorp_surface_info stencil;
-   uint32_t depth_format;
-   struct brw_blorp_surface_info src;
-   struct brw_blorp_surface_info dst;
-   enum isl_aux_op hiz_op;
+
    bool full_surface_hiz_op;
-   enum isl_aux_op fast_clear_op;
    uint8_t color_write_disable;
-   struct brw_blorp_wm_inputs wm_inputs;
+   enum isl_aux_op fast_clear_op;
+   enum isl_aux_op hiz_op;
+
+   struct blorp_wm_inputs wm_inputs;
    struct blorp_vs_inputs vs_inputs;
-   bool dst_clear_color_as_input;
+
    unsigned num_samples;
    unsigned num_draw_buffers;
    unsigned num_layers;
-   uint32_t vs_prog_kernel;
-   struct brw_vs_prog_data *vs_prog_data;
-   uint32_t sf_prog_kernel;
-   struct brw_sf_prog_data *sf_prog_data;
-   uint32_t wm_prog_kernel;
-   struct brw_wm_prog_data *wm_prog_data;
-   uint32_t cs_prog_kernel;
-   struct brw_cs_prog_data *cs_prog_data;
+   bool dst_clear_color_as_input;
 
    bool use_pre_baked_binding_table;
    uint32_t pre_baked_binding_table_offset;
+
+   uint32_t vs_prog_kernel;
+   uint32_t sf_prog_kernel;
+   uint32_t wm_prog_kernel;
+   uint32_t cs_prog_kernel;
+
+   /* These are pointers to struct {brw,elk}_stage_prog_data. */
+   void *vs_prog_data;
+   void *sf_prog_data;
+   void *fs_prog_data;
+   void *cs_prog_data;
+
    enum blorp_shader_type shader_type;
    enum blorp_shader_pipeline shader_pipeline;
 };
@@ -265,23 +310,23 @@ const char *blorp_op_to_name(enum blorp_op op);
 
 void blorp_params_init(struct blorp_params *params);
 
-struct brw_blorp_base_key
+struct blorp_base_key
 {
    char name[8];
    enum blorp_shader_type shader_type;
    enum blorp_shader_pipeline shader_pipeline;
 };
 
-#define BRW_BLORP_BASE_KEY_INIT(_type)                  \
-   (struct brw_blorp_base_key) {                        \
-      .name = "blorp",                                  \
-      .shader_type = _type,                             \
-      .shader_pipeline = BLORP_SHADER_PIPELINE_RENDER,  \
+#define BLORP_BASE_KEY_INIT(_type, _pipeline)   \
+   (struct blorp_base_key) {                    \
+      .name = "blorp",                          \
+      .shader_type = (_type),                   \
+      .shader_pipeline = (_pipeline),           \
    }
 
-struct brw_blorp_blit_prog_key
+struct blorp_blit_prog_key
 {
-   struct brw_blorp_base_key base;
+   struct blorp_base_key base;
 
    /* Number of samples per pixel that have been configured in the surface
     * state for texturing from.
@@ -415,36 +460,56 @@ struct brw_blorp_blit_prog_key
 bool blorp_blitter_supports_aux(const struct intel_device_info *devinfo,
                                 enum isl_aux_usage aux_usage);
 
-void brw_blorp_init_wm_prog_key(struct brw_wm_prog_key *wm_key);
-void brw_blorp_init_cs_prog_key(struct brw_cs_prog_key *cs_key);
-
 const char *blorp_shader_type_to_name(enum blorp_shader_type type);
 const char *blorp_shader_pipeline_to_name(enum blorp_shader_pipeline pipe);
 
-const unsigned *
+struct blorp_program {
+   const void *kernel;
+   uint32_t    kernel_size;
+
+   const void *prog_data;
+   uint32_t    prog_data_size;
+};
+
+static inline struct blorp_program
 blorp_compile_fs(struct blorp_context *blorp, void *mem_ctx,
                  struct nir_shader *nir,
-                 struct brw_wm_prog_key *wm_key,
+                 bool multisample_fbo,
+                 bool is_fast_clear,
                  bool use_repclear,
-                 struct brw_wm_prog_data *wm_prog_data);
+                 const void *key, uint32_t key_size)
+{
+   return blorp->compiler->compile_fs(blorp, mem_ctx, nir, multisample_fbo,
+                                      is_fast_clear, use_repclear,
+                                      key, key_size);
+}
 
-const unsigned *
+static inline struct blorp_program
 blorp_compile_vs(struct blorp_context *blorp, void *mem_ctx,
-                 struct nir_shader *nir,
-                 struct brw_vs_prog_data *vs_prog_data);
+                 struct nir_shader *nir, const void *key, uint32_t key_size)
+{
+   return blorp->compiler->compile_vs(blorp, mem_ctx, nir, key, key_size);
+}
 
-bool
+static inline bool
 blorp_ensure_sf_program(struct blorp_batch *batch,
-                        struct blorp_params *params);
+                        struct blorp_params *params)
+{
+   struct blorp_compiler *c = batch->blorp->compiler;
+   /* Absence of callback indicates it is not needed.  This is the case for
+    * brw, which is Gfx9+.
+    */
+   return !c->ensure_sf_program || c->ensure_sf_program(batch, params);
+}
 
 static inline uint8_t
 blorp_get_cs_local_y(struct blorp_params *params)
 {
    uint32_t height = params->y1 - params->y0;
    uint32_t or_ys = params->y0 | params->y1;
-   if (height > 32 || (or_ys & 3) == 0) {
+   if (height > 32 || util_is_aligned(or_ys, 4)) {
       return 4;
-   } else if ((or_ys & 1) == 0) {
+   } else if (util_is_aligned(or_ys, 2)) {
       return 2;
    } else {
       return 1;
@@ -460,11 +525,60 @@ blorp_set_cs_dims(struct nir_shader *nir, uint8_t local_y)
    nir->info.workgroup_size[2] = 1;
 }
 
-const unsigned *
+static inline struct blorp_program
 blorp_compile_cs(struct blorp_context *blorp, void *mem_ctx,
-                 struct nir_shader *nir,
-                 struct brw_cs_prog_key *cs_key,
-                 struct brw_cs_prog_data *cs_prog_data);
+                 struct nir_shader *nir, const void *key, uint32_t key_size)
+{
+   return blorp->compiler->compile_cs(blorp, mem_ctx, nir, key, key_size);
+}
+
+static inline bool
+blorp_params_get_layer_offset_vs(struct blorp_batch *batch,
+                                 struct blorp_params *params)
+{
+   return batch->blorp->compiler->params_get_layer_offset_vs(batch, params);
+}
+
+/* This means: blorp_params->wm_inputs.blit should be used. */
+static inline bool
+blorp_op_type_is_blit(enum blorp_op op)
+{
+   switch (op) {
+   case BLORP_OP_BLIT:
+   case BLORP_OP_COPY:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* This means: blorp_params->wm_inputs.clear should be used. */
+static inline bool
+blorp_op_type_is_clear(enum blorp_op op)
+{
+   switch (op) {
+   case BLORP_OP_CCS_AMBIGUATE:
+   case BLORP_OP_CCS_COLOR_CLEAR:
+   case BLORP_OP_CCS_PARTIAL_RESOLVE:
+   case BLORP_OP_CCS_RESOLVE:
+   case BLORP_OP_FAST_STENCIL_CLEAR:
+   case BLORP_OP_HIZ_AMBIGUATE:
+   case BLORP_OP_HIZ_CLEAR:
+   case BLORP_OP_HIZ_RESOLVE:
+   case BLORP_OP_HIZ_STENCIL_CLEAR:
+   case BLORP_OP_MCS_AMBIGUATE:
+   case BLORP_OP_MCS_COLOR_CLEAR:
+   case BLORP_OP_MCS_PARTIAL_RESOLVE:
+   case BLORP_OP_LINEAR_SURFACE_CLEAR:
+   case BLORP_OP_SLOW_COLOR_CLEAR:
+   case BLORP_OP_SLOW_STENCIL_CLEAR:
+   case BLORP_OP_SLOW_DEPTH_STENCIL_CLEAR:
+   case BLORP_OP_SLOW_DEPTH_CLEAR:
+      return true;
+   default:
+      return false;
+   }
+}
 
 /** \} */
 

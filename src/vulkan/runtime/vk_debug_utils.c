@@ -32,6 +32,7 @@
 #include "vk_util.h"
 #include "stdarg.h"
 #include "util/u_dynarray.h"
+#include "util/u_printf.h"
 
 void
 vk_debug_message(struct vk_instance *instance,
@@ -80,6 +81,69 @@ vk_debug_message_instance(struct vk_instance *instance,
           (messenger->type & types))
          messenger->callback(severity, types, &cbData, messenger->data);
    }
+}
+
+void
+vk_address_binding_report(struct vk_instance *instance,
+                          struct vk_object_base *object, 
+                          uint64_t base_address,
+                          uint64_t size,
+                          VkDeviceAddressBindingTypeEXT type)
+{
+   if (list_is_empty(&instance->debug_utils.callbacks))
+      return;
+
+   VkDeviceAddressBindingCallbackDataEXT addr_binding = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT,
+      .flags = object->client_visible ? 0 : VK_DEVICE_ADDRESS_BINDING_INTERNAL_OBJECT_BIT_EXT,
+      .baseAddress = base_address,
+      .size = size,
+      .bindingType = type,
+   };
+
+   VkDebugUtilsObjectNameInfoEXT object_name_info = {
+         .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+         .pNext = NULL,
+         .objectType = object->type,
+         .objectHandle = (uint64_t)(uintptr_t)object,
+         .pObjectName = object->object_name,
+   };
+
+   VkDebugUtilsMessengerCallbackDataEXT cb_data = {
+      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT,
+      .pNext = &addr_binding,
+      .objectCount = 1,
+      .pObjects = &object_name_info,
+   };
+
+   vk_debug_message(instance, VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+                    VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT,
+                    &cb_data);
+}
+
+void
+vk_emit_device_memory_report(struct vk_device* device,
+                             VkDeviceMemoryReportEventTypeEXT type,
+                             uint64_t mem_obj_id,
+                             VkDeviceSize size,
+                             VkObjectType obj_type,
+                             uint64_t obj_handle,
+                             uint32_t heap_index)
+{
+   assert(device->memory_reports);
+
+   const VkDeviceMemoryReportCallbackDataEXT report = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_REPORT_CALLBACK_DATA_EXT,
+      .type = type,
+      .memoryObjectId = mem_obj_id,
+      .size = size,
+      .objectType = obj_type,
+      .objectHandle = obj_handle,
+      .heapIndex = heap_index,
+   };
+
+   for (uint32_t i = 0; i < device->memory_report_count; i++)
+      device->memory_reports[i].callback(&report, device->memory_reports[i].data);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -191,13 +255,57 @@ vk_common_set_object_name_locked(
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_DebugMarkerSetObjectNameEXT(
+   VkDevice _device,
+   const VkDebugMarkerObjectNameInfoEXT *pNameInfo)
+{
+   VK_FROM_HANDLE(vk_device, device, _device);
+
+   assert(pNameInfo->sType == VK_STRUCTURE_TYPE_DEBUG_MARKER_OBJECT_NAME_INFO_EXT);
+
+   VkObjectType object_type;
+   switch (pNameInfo->objectType) {
+   case VK_DEBUG_REPORT_OBJECT_TYPE_SURFACE_KHR_EXT:
+      object_type = VK_OBJECT_TYPE_SURFACE_KHR;
+      break;
+   case VK_DEBUG_REPORT_OBJECT_TYPE_SWAPCHAIN_KHR_EXT:
+      object_type = VK_OBJECT_TYPE_SWAPCHAIN_KHR;
+      break;
+   case VK_DEBUG_REPORT_OBJECT_TYPE_DEBUG_REPORT_CALLBACK_EXT_EXT:
+      object_type = VK_OBJECT_TYPE_DEBUG_REPORT_CALLBACK_EXT;
+      break;
+   case VK_DEBUG_REPORT_OBJECT_TYPE_DISPLAY_KHR_EXT:
+      object_type = VK_OBJECT_TYPE_DISPLAY_KHR;
+      break;
+   case VK_DEBUG_REPORT_OBJECT_TYPE_DISPLAY_MODE_KHR_EXT:
+      object_type = VK_OBJECT_TYPE_DISPLAY_MODE_KHR;
+      break;
+   case VK_DEBUG_REPORT_OBJECT_TYPE_VALIDATION_CACHE_EXT_EXT:
+      object_type = VK_OBJECT_TYPE_VALIDATION_CACHE_EXT;
+      break;
+   default:
+      object_type = (VkObjectType)pNameInfo->objectType;
+      break;
+   }
+
+   VkDebugUtilsObjectNameInfoEXT name_info = {
+      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+      .objectType = object_type,
+      .objectHandle = pNameInfo->object,
+      .pObjectName = pNameInfo->pObjectName,
+   };
+
+   return device->dispatch_table.SetDebugUtilsObjectNameEXT(_device, &name_info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
 vk_common_SetDebugUtilsObjectNameEXT(
    VkDevice _device,
    const VkDebugUtilsObjectNameInfoEXT *pNameInfo)
 {
    VK_FROM_HANDLE(vk_device, device, _device);
 
-#ifdef ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    if (pNameInfo->objectType == VK_OBJECT_TYPE_SWAPCHAIN_KHR ||
        pNameInfo->objectType == VK_OBJECT_TYPE_SURFACE_KHR) {
 #else
@@ -220,10 +328,12 @@ vk_common_SetDebugUtilsObjectNameEXT(
       vk_free(alloc, object->object_name);
       object->object_name = NULL;
    }
-   object->object_name = vk_strdup(alloc, pNameInfo->pObjectName,
-                                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!object->object_name)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (pNameInfo->pObjectName != NULL) {
+      object->object_name = vk_strdup(alloc, pNameInfo->pObjectName,
+                                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!object->object_name)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
 
    return VK_SUCCESS;
 }
@@ -242,7 +352,7 @@ vk_common_append_debug_label(struct vk_device *device,
                              struct util_dynarray *labels,
                              const VkDebugUtilsLabelEXT *pLabelInfo)
 {
-   util_dynarray_append(labels, VkDebugUtilsLabelEXT, *pLabelInfo);
+   util_dynarray_append(labels, *pLabelInfo);
    VkDebugUtilsLabelEXT *current_label =
       util_dynarray_top_ptr(labels, VkDebugUtilsLabelEXT);
    current_label->pLabelName =
@@ -323,18 +433,15 @@ vk_common_CmdInsertDebugUtilsLabelEXT(
    command_buffer->region_begin = false;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-vk_common_QueueBeginDebugUtilsLabelEXT(
-   VkQueue _queue,
-   const VkDebugUtilsLabelEXT *pLabelInfo)
+void
+vk_queue_begin_debug_utils_label(struct vk_queue *queue,
+                                 const VkDebugUtilsLabelEXT *pLabelInfo)
 {
-   VK_FROM_HANDLE(vk_queue, queue, _queue);
-
    /* If the latest label was submitted by QueueInsertDebugUtilsLabelEXT, we
     * should remove it first.
     */
    if (!queue->region_begin)
-      (void)util_dynarray_pop(&queue->labels, VkDebugUtilsLabelEXT);
+      vk_common_pop_debug_label(queue->base.device, &queue->labels);
 
    vk_common_append_debug_label(queue->base.device,
                                 &queue->labels,
@@ -343,10 +450,20 @@ vk_common_QueueBeginDebugUtilsLabelEXT(
 }
 
 VKAPI_ATTR void VKAPI_CALL
-vk_common_QueueEndDebugUtilsLabelEXT(VkQueue _queue)
+vk_common_QueueBeginDebugUtilsLabelEXT(
+   VkQueue _queue,
+   const VkDebugUtilsLabelEXT *pLabelInfo)
 {
    VK_FROM_HANDLE(vk_queue, queue, _queue);
 
+   vk_queue_lock(queue);
+   vk_queue_begin_debug_utils_label(queue, pLabelInfo);
+   vk_queue_unlock(queue);
+}
+
+void
+vk_queue_end_debug_utils_label(struct vk_queue *queue)
+{
    /* If the latest label was submitted by QueueInsertDebugUtilsLabelEXT, we
     * should remove it first.
     */
@@ -358,12 +475,19 @@ vk_common_QueueEndDebugUtilsLabelEXT(VkQueue _queue)
 }
 
 VKAPI_ATTR void VKAPI_CALL
-vk_common_QueueInsertDebugUtilsLabelEXT(
-   VkQueue _queue,
-   const VkDebugUtilsLabelEXT *pLabelInfo)
+vk_common_QueueEndDebugUtilsLabelEXT(VkQueue _queue)
 {
    VK_FROM_HANDLE(vk_queue, queue, _queue);
 
+   vk_queue_lock(queue);
+   vk_queue_end_debug_utils_label(queue);
+   vk_queue_unlock(queue);
+}
+
+static void
+vk_queue_insert_debug_utils_label(struct vk_queue *queue,
+                                  const VkDebugUtilsLabelEXT *pLabelInfo)
+{
    /* If the latest label was submitted by QueueInsertDebugUtilsLabelEXT, we
     * should remove it first.
     */
@@ -374,4 +498,27 @@ vk_common_QueueInsertDebugUtilsLabelEXT(
                                 &queue->labels,
                                 pLabelInfo);
    queue->region_begin = false;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+vk_common_QueueInsertDebugUtilsLabelEXT(
+   VkQueue _queue,
+   const VkDebugUtilsLabelEXT *pLabelInfo)
+{
+   VK_FROM_HANDLE(vk_queue, queue, _queue);
+
+   vk_queue_lock(queue);
+   vk_queue_insert_debug_utils_label(queue, pLabelInfo);
+   vk_queue_unlock(queue);
+}
+
+VkResult
+vk_check_printf_status(struct vk_device *dev, struct u_printf_ctx *ctx)
+{
+   if (u_printf_check_abort(stdout, ctx)) {
+      vk_device_set_lost(dev, "GPU abort.");
+      return VK_ERROR_DEVICE_LOST;
+   } else {
+      return VK_SUCCESS;
+   }
 }

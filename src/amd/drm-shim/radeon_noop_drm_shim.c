@@ -4,6 +4,7 @@
 #include "common/amd_family.h"
 #include "drm-shim/drm_shim.h"
 #include "util/log.h"
+#include "util/os_misc.h"
 #include <util/u_math.h>
 #include <radeon_drm.h>
 
@@ -114,6 +115,8 @@ radeon_ioctl_gem_mmap(int fd, unsigned long request, void *arg)
 
    mmap_bo->addr_ptr = drm_shim_bo_get_mmap_offset(shim_fd, bo);
 
+   drm_shim_bo_put(bo);
+
    return 0;
 }
 
@@ -153,7 +156,7 @@ static const struct radeon_pci_id radeon_pci_ids[] = {
 static void
 radeon_get_device_id()
 {
-   const char *gpu_id = getenv("RADEON_GPU_ID");
+   const char *gpu_id = os_get_option("RADEON_GPU_ID");
    if (!gpu_id)
       return;
 

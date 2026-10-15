@@ -63,7 +63,7 @@ lima_ioctl_gem_create(int fd, unsigned long request, void *arg)
 
    struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
    struct shim_bo *bo = calloc(1, sizeof(*bo));
-   size_t size = ALIGN(create->size, 4096);
+   size_t size = align(create->size, 4096);
 
    drm_shim_bo_init(bo, size);
 
@@ -84,6 +84,8 @@ lima_ioctl_gem_info(int fd, unsigned long request, void *arg)
 
    gem_info->va = bo->mem_addr;
    gem_info->offset = drm_shim_bo_get_mmap_offset(shim_fd, bo);
+
+   drm_shim_bo_put(bo);
 
    return 0;
 }

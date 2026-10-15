@@ -27,11 +27,15 @@
  * the proliferation of #ifdef'ery to support environments without libdrm.
  */
 
+#ifndef LIBDRM_H
+#define LIBDRM_H
+
 #ifdef HAVE_LIBDRM
 #include <xf86drm.h>
 #else
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -44,6 +48,14 @@
 #define DRM_BUS_USB       1
 #define DRM_BUS_PLATFORM  2
 #define DRM_BUS_HOST1X    3
+
+typedef unsigned int drm_magic_t;
+
+static int
+drmGetMagic(int fd, drm_magic_t * magic)
+{
+  return -EINVAL;
+}
 
 typedef struct _drmPciDeviceInfo {
     uint16_t vendor_id;
@@ -119,6 +131,18 @@ drmFreeDevices(drmDevicePtr devices[], int count) {}
 static inline char*
 drmGetDeviceNameFromFd2(int fd) { return NULL;}
 
+static inline int
+drmGetNodeTypeFromFd(int fd)
+{
+   return -1;
+}
+
+static inline char *
+drmGetRenderDeviceNameFromFd(int fd)
+{
+   return NULL;
+}
+
 typedef struct _drmVersion {
     int     version_major;        /**< Major version */
     int     version_minor;        /**< Minor version */
@@ -136,5 +160,7 @@ drmGetVersion(int fd) { return NULL; }
 
 static inline void
 drmFreeVersion(struct _drmVersion *v) {}
+
+#endif
 
 #endif

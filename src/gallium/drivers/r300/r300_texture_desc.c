@@ -1,25 +1,8 @@
 /*
  * Copyright 2008 Corbin Simpson <MostAwesomeDude@gmail.com>
  * Copyright 2010 Marek Olšák <maraeo@gmail.com>
- *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * on the rights to use, copy, modify, merge, publish, distribute, sub
- * license, and/or sell copies of the Software, and to permit persons to whom
- * the Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice (including the next
- * paragraph) shall be included in all copies or substantial portions of the
- * Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL
- * THE AUTHOR(S) AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM,
- * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
- * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
- * USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ * SPDX-License-Identifier: MIT
+ */
 
 #include "r300_texture_desc.h"
 #include "r300_context.h"
@@ -154,6 +137,14 @@ static unsigned r300_texture_get_stride(struct r300_screen *screen,
                                               DIM_WIDTH, is_rs690,
                                               tex->b.bind & PIPE_BIND_SCANOUT);
         width = align(width, tile_width);
+
+        /* NPOT textures use stride addressing (TX_PITCH_EN). Keep macro-tiled
+         * strides at an even number of macro tiles in X to prevent flakes. */
+        if (tex->b.target != PIPE_TEXTURE_3D &&
+            tex->tex.macrotile[level] &&
+            tex->tex.uses_stride_addressing) {
+            width = align(width, tile_width * 2);
+        }
 
         stride = util_format_get_stride(tex->b.format, width);
         /* The alignment to 32 bytes is sort of implied by the layout... */
@@ -375,11 +366,7 @@ static void r300_setup_hyperz_properties(struct r300_screen *screen,
         tex->tex.microtile) {
         unsigned i, pipes;
 
-        if (screen->caps.family == CHIP_RV530) {
-            pipes = screen->info.r300_num_z_pipes;
-        } else {
-            pipes = screen->info.r300_num_gb_pipes;
-        }
+        pipes = r300_hyperz_pipe_count(screen);
 
         for (i = 0; i <= tex->b.last_level; i++) {
             unsigned zcomp_numdw, zcompsize, hiz_numdw, stride, height;
@@ -529,6 +516,9 @@ static void r300_setup_tiling(struct r300_screen *screen,
         case 2:
             tex->tex.microtile = RADEON_LAYOUT_SQUARETILED;
             break;
+    }
+    if (tex->b.bind & PIPE_BIND_SCANOUT) {
+        tex->tex.microtile = RADEON_LAYOUT_LINEAR;
     }
 
     if (dbg_no_tiling) {

@@ -21,12 +21,17 @@
  * IN THE SOFTWARE.
  */
 
-#include "v3dv_private.h"
-#include "drm-uapi/v3d_drm.h"
+#include "v3dv_device.h"
+#include "v3dv_cmd_buffer.h"
+#include "v3dv_image.h"
+#include "v3dv_entrypoints.h"
+#include "v3dv_version_dispatch.h"
+#include <xf86drm.h>
 
 #include "broadcom/clif/clif_dump.h"
 #include "util/libsync.h"
 #include "util/os_time.h"
+#include "util/perf/cpu_trace.h"
 #include "vk_drm_syncobj.h"
 
 #include <errno.h>
@@ -42,8 +47,9 @@ v3dv_clif_dump(struct v3dv_device *device,
          V3D_DBG(CLIF)))
       return;
 
+   struct log_stream *stream = mesa_log_streami();
    struct clif_dump *clif = clif_dump_init(&device->devinfo,
-                                           stderr,
+                                           stream,
                                            V3D_DBG(CL) ||
                                            V3D_DBG(CL_NO_BIN),
                                            V3D_DBG(CL_NO_BIN));
@@ -55,7 +61,7 @@ v3dv_clif_dump(struct v3dv_device *device,
 
       bool ok = v3dv_bo_map(device, bo, bo->size);
       if (!ok) {
-         fprintf(stderr, "failed to map BO for clif_dump.\n");
+         mesa_loge("failed to map BO for clif_dump.\n");
          ralloc_free(name);
          goto free_clif;
       }
@@ -68,53 +74,38 @@ v3dv_clif_dump(struct v3dv_device *device,
 
  free_clif:
    clif_dump_destroy(clif);
+   mesa_log_stream_destroy(stream);
 }
 
 static VkResult
 queue_wait_idle(struct v3dv_queue *queue,
                 struct v3dv_submit_sync_info *sync_info)
 {
-   if (queue->device->pdevice->caps.multisync) {
-      int ret = drmSyncobjWait(queue->device->pdevice->render_fd,
-                               queue->last_job_syncs.syncs, 4,
-                               INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
-                               NULL);
-      if (ret) {
-         return vk_errorf(queue, VK_ERROR_DEVICE_LOST,
-                          "syncobj wait failed: %m");
-      }
+   int ret = drmSyncobjWait(queue->device->pdevice->render_fd,
+                            queue->last_job_syncs.syncs, 4,
+                            INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                            NULL);
+   if (ret)
+      return vk_errorf(queue, VK_ERROR_DEVICE_LOST, "syncobj wait failed: %m");
 
-      bool first = true;
-      for (int i = 0; i < 4; i++) {
-         if (!queue->last_job_syncs.first[i])
-            first = false;
-      }
+   bool first = true;
+   for (int i = 0; i < 4; i++) {
+      if (!queue->last_job_syncs.first[i])
+         first = false;
+   }
 
-      /* If we're not the first job, that means we're waiting on some
-       * per-queue-type syncobj which transitively waited on the semaphores
-       * so we can skip the semaphore wait.
-       */
-      if (first) {
-         VkResult result = vk_sync_wait_many(&queue->device->vk,
-                                             sync_info->wait_count,
-                                             sync_info->waits,
-                                             VK_SYNC_WAIT_COMPLETE,
-                                             UINT64_MAX);
-         if (result != VK_SUCCESS)
-            return result;
-      }
-   } else {
-      /* Without multisync, all the semaphores are baked into the one syncobj
-       * at the start of each submit so we only need to wait on the one.
-       */
-      int ret = drmSyncobjWait(queue->device->pdevice->render_fd,
-                               &queue->last_job_syncs.syncs[V3DV_QUEUE_ANY], 1,
-                               INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
-                               NULL);
-      if (ret) {
-         return vk_errorf(queue, VK_ERROR_DEVICE_LOST,
-                          "syncobj wait failed: %m");
-      }
+   /* If we're not the first job, that means we're waiting on some
+    * per-queue-type syncobj which transitively waited on the semaphores
+    * so we can skip the semaphore wait.
+    */
+   if (first) {
+      VkResult result = vk_sync_wait_many(&queue->device->vk,
+                                          sync_info->wait_count,
+                                          sync_info->waits,
+                                          VK_SYNC_WAIT_COMPLETE,
+                                          UINT64_MAX);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    for (int i = 0; i < 4; i++)
@@ -314,6 +305,7 @@ handle_reset_query_cpu_job(struct v3dv_queue *queue,
                            struct v3dv_submit_sync_info *sync_info,
                            bool signal_syncs)
 {
+   MESA_TRACE_FUNC();
    struct v3dv_device *device = queue->device;
    struct v3dv_reset_query_cpu_job_info *info = &job->cpu.query_reset;
    assert(info->pool);
@@ -349,8 +341,10 @@ handle_reset_query_cpu_job(struct v3dv_queue *queue,
 
          set_multisync(&ms, sync_info, NULL, 0, (void *)&reset, device, job,
                        V3DV_QUEUE_CPU, V3DV_QUEUE_CPU, V3D_CPU, signal_syncs);
-         if (!ms.base.id)
+         if (!ms.base.id) {
+            free(syncs);
             return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
       } else {
          assert(info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR);
          struct drm_v3d_reset_performance_query reset = {0};
@@ -389,8 +383,11 @@ handle_reset_query_cpu_job(struct v3dv_queue *queue,
 
          set_multisync(&ms, sync_info, waits, wait_count, (void *)&reset, device, job,
                        V3DV_QUEUE_CPU, V3DV_QUEUE_CPU, V3D_CPU, signal_syncs);
-         if (!ms.base.id)
+         if (!ms.base.id) {
+            free(syncs);
+            free(kperfmon_ids);
             return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
       }
 
       submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
@@ -411,8 +408,8 @@ handle_reset_query_cpu_job(struct v3dv_queue *queue,
        * submitted work to complete before executing (which we accomplish by using
        * V3DV_BARRIER_ALL on them) and that includes reset jobs submitted to the CPU queue.
        */
-      int ret = v3dv_ioctl(device->pdevice->render_fd,
-                           DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+      int ret = v3d_ioctl(device->pdevice->render_fd,
+                          DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
 
       free(syncs);
       free(kperfmon_ids);
@@ -469,51 +466,42 @@ static VkResult
 export_perfmon_last_job_sync(struct v3dv_queue *queue, struct v3dv_job *job, int *fd)
 {
    int err;
-   if (job->device->pdevice->caps.multisync) {
-      static const enum v3dv_queue_type queues_to_sync[] = {
-         V3DV_QUEUE_CL,
-         V3DV_QUEUE_CSD,
-      };
+   static const enum v3dv_queue_type queues_to_sync[] = {
+      V3DV_QUEUE_CL,
+      V3DV_QUEUE_CSD,
+   };
 
-      for (uint32_t i = 0; i < ARRAY_SIZE(queues_to_sync); i++) {
-         enum v3dv_queue_type queue_type = queues_to_sync[i];
-         int tmp_fd = -1;
+   for (uint32_t i = 0; i < ARRAY_SIZE(queues_to_sync); i++) {
+      enum v3dv_queue_type queue_type = queues_to_sync[i];
+      int tmp_fd = -1;
 
-         err = drmSyncobjExportSyncFile(job->device->pdevice->render_fd,
-                                        queue->last_job_syncs.syncs[queue_type],
-                                        &tmp_fd);
-
-         if (err) {
-            close(*fd);
-            return vk_errorf(&job->device->queue, VK_ERROR_UNKNOWN,
-                             "sync file export failed: %m");
-         }
-
-         err = sync_accumulate("v3dv", fd, tmp_fd);
-
-         if (err) {
-            close(tmp_fd);
-            close(*fd);
-            return vk_errorf(&job->device->queue, VK_ERROR_UNKNOWN,
-                             "failed to accumulate sync files: %m");
-         }
-      }
-   } else {
       err = drmSyncobjExportSyncFile(job->device->pdevice->render_fd,
-                                     queue->last_job_syncs.syncs[V3DV_QUEUE_ANY],
-                                     fd);
+                                     queue->last_job_syncs.syncs[queue_type],
+                                     &tmp_fd);
 
       if (err) {
+         close(*fd);
          return vk_errorf(&job->device->queue, VK_ERROR_UNKNOWN,
                           "sync file export failed: %m");
       }
+
+      err = sync_accumulate("v3dv", fd, tmp_fd);
+
+      if (err) {
+         close(tmp_fd);
+         close(*fd);
+         return vk_errorf(&job->device->queue, VK_ERROR_UNKNOWN,
+                          "failed to accumulate sync files: %m");
+      }
    }
+
    return VK_SUCCESS;
 }
 
 static VkResult
 handle_end_query_cpu_job(struct v3dv_job *job, uint32_t counter_pass_idx)
 {
+   MESA_TRACE_FUNC();
    VkResult result = VK_SUCCESS;
 
    mtx_lock(&job->device->query_mutex);
@@ -570,6 +558,7 @@ handle_copy_query_results_cpu_job(struct v3dv_queue *queue,
                                   struct v3dv_submit_sync_info *sync_info,
                                   bool signal_syncs)
 {
+   MESA_TRACE_FUNC();
    struct v3dv_device *device = queue->device;
    struct v3dv_copy_query_results_cpu_job_info *info =
       &job->cpu.query_copy_results;
@@ -624,8 +613,12 @@ handle_copy_query_results_cpu_job(struct v3dv_queue *queue,
 
          set_multisync(&ms, sync_info, NULL, 0, (void *)&copy, device, job,
                        V3DV_QUEUE_CPU, V3DV_QUEUE_CPU, V3D_CPU, signal_syncs);
-         if (!ms.base.id)
+         if (!ms.base.id) {
+            free(bo_handles);
+            free(offsets);
+            free(syncs);
             return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
       } else {
          assert(info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR);
 
@@ -677,15 +670,20 @@ handle_copy_query_results_cpu_job(struct v3dv_queue *queue,
 
          set_multisync(&ms, sync_info, waits, wait_count, (void *)&copy, device, job,
                        V3DV_QUEUE_CPU, V3DV_QUEUE_CPU, V3D_CPU, signal_syncs);
-         if (!ms.base.id)
+         if (!ms.base.id) {
+            free(kperfmon_ids);
+            free(bo_handles);
+            free(offsets);
+            free(syncs);
             return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
       }
 
       submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
       submit.extensions = (uintptr_t)(void *)&ms;
 
-      int ret = v3dv_ioctl(device->pdevice->render_fd,
-                           DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+      int ret = v3d_ioctl(device->pdevice->render_fd,
+                          DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
 
       free(kperfmon_ids);
       free(bo_handles);
@@ -725,6 +723,7 @@ handle_timestamp_query_cpu_job(struct v3dv_queue *queue,
                                struct v3dv_submit_sync_info *sync_info,
                                bool signal_syncs)
 {
+   MESA_TRACE_FUNC();
    struct v3dv_device *device = queue->device;
 
    assert(job->type == V3DV_JOB_TYPE_CPU_TIMESTAMP_QUERY);
@@ -799,13 +798,16 @@ handle_timestamp_query_cpu_job(struct v3dv_queue *queue,
 
    set_multisync(&ms, sync_info, NULL, 0, (void *)&timestamp, device, job,
 	         V3DV_QUEUE_CPU, V3DV_QUEUE_CPU, V3D_CPU, signal_syncs);
-   if (!ms.base.id)
+   if (!ms.base.id) {
+      free(offsets);
+      free(syncs);
       return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
    submit.extensions = (uintptr_t)(void *)&ms;
 
-   int ret = v3dv_ioctl(device->pdevice->render_fd,
+   int ret = v3d_ioctl(device->pdevice->render_fd,
 			DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
 
    free(offsets);
@@ -826,6 +828,7 @@ handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
                             struct v3dv_submit_sync_info *sync_info,
                             bool signal_syncs)
 {
+   MESA_TRACE_FUNC();
    struct v3dv_device *device = queue->device;
 
    assert(job->type == V3DV_JOB_TYPE_CPU_CSD_INDIRECT);
@@ -864,13 +867,16 @@ handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
    submit.bo_handle_count = 1;
    submit.bo_handles = (uintptr_t)(void *)&bo->handle;
 
-   csd_job->csd.submit.bo_handle_count = csd_job->bo_count;
    uint32_t *bo_handles = (uint32_t *) malloc(sizeof(uint32_t) * csd_job->bo_count);
    uint32_t bo_idx = 0;
    set_foreach (csd_job->bos, entry) {
-      struct v3dv_bo *bo = (struct v3dv_bo *)entry->key;
-      bo_handles[bo_idx++] = bo->handle;
+      struct v3dv_bo *csd_bo = (struct v3dv_bo *)entry->key;
+      /* dedup against cpu_job bo */
+      if (csd_bo->handle == bo->handle)
+         continue;
+      bo_handles[bo_idx++] = csd_bo->handle;
    }
+   csd_job->csd.submit.bo_handle_count = bo_idx;
    csd_job->csd.submit.bo_handles = (uintptr_t)(void *)bo_handles;
 
    struct drm_v3d_indirect_csd indirect = {0};
@@ -906,7 +912,7 @@ handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
    submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
    submit.extensions = (uintptr_t)(void *)&ms;
 
-   int ret = v3dv_ioctl(device->pdevice->render_fd,
+   int ret = v3d_ioctl(device->pdevice->render_fd,
 			DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
 
    free(bo_handles);
@@ -921,147 +927,6 @@ handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
    return VK_SUCCESS;
 }
 
-/**
- * This handles semaphore waits for the single sync path by accumulating
- * wait semaphores into the QUEUE_ANY syncobj. Notice this is only required
- * to ensure we accumulate any *external* semaphores (since for anything else
- * we are already accumulating out syncs with each submission to the kernel).
- */
-static VkResult
-process_singlesync_waits(struct v3dv_queue *queue,
-                         uint32_t count, struct vk_sync_wait *waits)
-{
-   struct v3dv_device *device = queue->device;
-   assert(!device->pdevice->caps.multisync);
-
-   if (count == 0)
-      return VK_SUCCESS;
-
-   VkResult result = VK_SUCCESS;
-
-   int err = 0;
-   int fd = -1;
-   err = drmSyncobjExportSyncFile(device->pdevice->render_fd,
-                                  queue->last_job_syncs.syncs[V3DV_QUEUE_ANY],
-                                  &fd);
-   if (err) {
-      result = vk_errorf(queue, VK_ERROR_UNKNOWN,
-                         "sync file export failed: %m");
-      goto fail;
-   }
-
-   for (uint32_t i = 0; i < count; i++) {
-      uint32_t syncobj = vk_sync_as_drm_syncobj(waits[i].sync)->syncobj;
-      int wait_fd = -1;
-
-      err = drmSyncobjExportSyncFile(device->pdevice->render_fd,
-                                     syncobj, &wait_fd);
-      if (err) {
-         result = vk_errorf(queue, VK_ERROR_UNKNOWN,
-                            "sync file export failed: %m");
-         goto fail;
-      }
-
-      err = sync_accumulate("v3dv", &fd, wait_fd);
-      close(wait_fd);
-      if (err) {
-         result = vk_errorf(queue, VK_ERROR_UNKNOWN,
-                            "sync file merge failed: %m");
-         goto fail;
-      }
-   }
-
-   err = drmSyncobjImportSyncFile(device->pdevice->render_fd,
-                                  queue->last_job_syncs.syncs[V3DV_QUEUE_ANY],
-                                  fd);
-   if (err) {
-      result = vk_errorf(queue, VK_ERROR_UNKNOWN,
-                         "sync file import failed: %m");
-   }
-
-fail:
-   close(fd);
-   return result;
-}
-
-/**
- * This handles signaling for the single-sync path by importing the QUEUE_ANY
- * syncobj into all syncs to be signaled.
- */
-static VkResult
-process_singlesync_signals(struct v3dv_queue *queue,
-                           uint32_t count, struct vk_sync_signal *signals)
-{
-   struct v3dv_device *device = queue->device;
-   assert(!device->pdevice->caps.multisync && count > 0);
-
-   if (device->pdevice->caps.multisync)
-      return VK_SUCCESS;
-
-   int fd = -1;
-   drmSyncobjExportSyncFile(device->pdevice->render_fd,
-                            queue->last_job_syncs.syncs[V3DV_QUEUE_ANY],
-                            &fd);
-   if (fd == -1) {
-      return vk_errorf(queue, VK_ERROR_UNKNOWN,
-                       "sync file export failed: %m");
-   }
-
-   VkResult result = VK_SUCCESS;
-   for (uint32_t i = 0; i < count; i++) {
-      uint32_t syncobj = vk_sync_as_drm_syncobj(signals[i].sync)->syncobj;
-      int err = drmSyncobjImportSyncFile(device->pdevice->render_fd,
-                                         syncobj, fd);
-      if (err) {
-         result = vk_errorf(queue, VK_ERROR_UNKNOWN,
-                            "sync file import failed: %m");
-         break;
-      }
-   }
-
-   assert(fd >= 0);
-   close(fd);
-
-   return result;
-}
-
-/* This must be called after every submission in the single-sync path to
- * accumulate the out_sync into the QUEUE_ANY sync so we can serialize
- * jobs by waiting on the QUEUE_ANY sync.
- */
-static int
-update_any_queue_sync(struct v3dv_queue *queue, uint32_t out_sync)
-{
-   struct v3dv_device *device = queue->device;
-   assert(!device->pdevice->caps.multisync);
-
-   int render_fd = device->pdevice->render_fd;
-   int fd_any = -1, fd_out_sync = -1;
-   int err;
-   err  = drmSyncobjExportSyncFile(render_fd,
-                                   queue->last_job_syncs.syncs[V3DV_QUEUE_ANY],
-                                   &fd_any);
-   if (err)
-      goto fail;
-
-   err = drmSyncobjExportSyncFile(render_fd, out_sync, &fd_out_sync);
-   if (err)
-      goto fail;
-
-   err = sync_accumulate("v3dv", &fd_any, fd_out_sync);
-   if (err)
-      goto fail;
-
-   err = drmSyncobjImportSyncFile(render_fd,
-                                  queue->last_job_syncs.syncs[V3DV_QUEUE_ANY],
-                                  fd_any);
-
-fail:
-   close(fd_any);
-   close(fd_out_sync);
-   return err;
-}
-
 static VkResult
 handle_cl_job(struct v3dv_queue *queue,
               struct v3dv_job *job,
@@ -1069,6 +934,7 @@ handle_cl_job(struct v3dv_queue *queue,
               struct v3dv_submit_sync_info *sync_info,
               bool signal_syncs)
 {
+   MESA_TRACE_FUNC();
    struct v3dv_device *device = queue->device;
 
    struct drm_v3d_submit_cl submit = { 0 };
@@ -1086,7 +952,8 @@ handle_cl_job(struct v3dv_queue *queue,
    struct v3dv_bo *bcl_fist_bo =
       list_first_entry(&job->bcl.bo_list, struct v3dv_bo, list_link);
    submit.bcl_start = bcl_fist_bo->offset;
-   submit.bcl_end = job->bcl.bo->offset + v3dv_cl_offset(&job->bcl);
+   submit.bcl_end = job->suspending ? job->suspended_bcl_end :
+                                      job->bcl.bo->offset + v3dv_cl_offset(&job->bcl);
    submit.rcl_start = job->rcl.bo->offset;
    submit.rcl_end = job->rcl.bo->offset + v3dv_cl_offset(&job->rcl);
 
@@ -1161,39 +1028,32 @@ handle_cl_job(struct v3dv_queue *queue,
     * multiple semaphores extension.
     */
    struct drm_v3d_multi_sync ms = { 0 };
-   if (device->pdevice->caps.multisync) {
-      enum v3d_queue wait_stage = needs_rcl_sync ? V3D_RENDER : V3D_BIN;
-      set_multisync(&ms, sync_info, NULL, 0, NULL, device, job,
-                    V3DV_QUEUE_CL, V3DV_QUEUE_CL, wait_stage, signal_syncs);
-      if (!ms.base.id)
-         return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-      submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
-      submit.extensions = (uintptr_t)(void *)&ms;
-      /* Disable legacy sync interface when multisync extension is used */
-      submit.in_sync_rcl = 0;
-      submit.in_sync_bcl = 0;
-      submit.out_sync = 0;
-   } else {
-      uint32_t last_job_sync = queue->last_job_syncs.syncs[V3DV_QUEUE_ANY];
-      submit.in_sync_bcl = needs_bcl_sync ? last_job_sync : 0;
-      submit.in_sync_rcl = needs_rcl_sync ? last_job_sync : 0;
-      submit.out_sync = queue->last_job_syncs.syncs[V3DV_QUEUE_CL];
+   enum v3d_queue wait_stage = needs_rcl_sync ? V3D_RENDER : V3D_BIN;
+   set_multisync(&ms, sync_info, NULL, 0, NULL, device, job,
+                 V3DV_QUEUE_CL, V3DV_QUEUE_CL, wait_stage, signal_syncs);
+   if (!ms.base.id) {
+      free(bo_handles);
+      return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
+   submit.extensions = (uintptr_t)(void *)&ms;
+
+   /* We are using multisync so disable legacy single-sync interface */
+   submit.in_sync_rcl = 0;
+   submit.in_sync_bcl = 0;
+   submit.out_sync = 0;
+
    v3dv_clif_dump(device, job, &submit);
-   int ret = v3dv_ioctl(device->pdevice->render_fd,
-                        DRM_IOCTL_V3D_SUBMIT_CL, &submit);
+   int ret = v3d_ioctl(device->pdevice->render_fd,
+                       DRM_IOCTL_V3D_SUBMIT_CL, &submit);
 
    static bool warned = false;
    if (ret && !warned) {
-      fprintf(stderr, "Draw call returned %s. Expect corruption.\n",
-              strerror(errno));
+      mesa_loge("Draw call returned %s. Expect corruption.\n",
+                strerror(errno));
       warned = true;
    }
-
-   if (!device->pdevice->caps.multisync && ret == 0)
-      ret = update_any_queue_sync(queue, submit.out_sync);
 
    free(bo_handles);
    multisync_free(device, &ms);
@@ -1212,37 +1072,29 @@ handle_tfu_job(struct v3dv_queue *queue,
                struct v3dv_submit_sync_info *sync_info,
                bool signal_syncs)
 {
+   MESA_TRACE_FUNC();
    assert(!V3D_DBG(DISABLE_TFU));
 
    struct v3dv_device *device = queue->device;
-
-   const bool needs_sync = sync_info->wait_count || job->serialize;
 
    /* Replace single semaphore settings whenever our kernel-driver supports
     * multiple semaphore extension.
     */
    struct drm_v3d_multi_sync ms = { 0 };
-   if (device->pdevice->caps.multisync) {
-      set_multisync(&ms, sync_info, NULL, 0, NULL, device, job,
-                    V3DV_QUEUE_TFU, V3DV_QUEUE_TFU, V3D_TFU, signal_syncs);
-      if (!ms.base.id)
-         return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+   set_multisync(&ms, sync_info, NULL, 0, NULL, device, job,
+                 V3DV_QUEUE_TFU, V3DV_QUEUE_TFU, V3D_TFU, signal_syncs);
+   if (!ms.base.id)
+      return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-      job->tfu.flags |= DRM_V3D_SUBMIT_EXTENSION;
-      job->tfu.extensions = (uintptr_t)(void *)&ms;
-      /* Disable legacy sync interface when multisync extension is used */
-      job->tfu.in_sync = 0;
-      job->tfu.out_sync = 0;
-   } else {
-      uint32_t last_job_sync = queue->last_job_syncs.syncs[V3DV_QUEUE_ANY];
-      job->tfu.in_sync = needs_sync ? last_job_sync : 0;
-      job->tfu.out_sync = queue->last_job_syncs.syncs[V3DV_QUEUE_TFU];
-   }
-   int ret = v3dv_ioctl(device->pdevice->render_fd,
-                        DRM_IOCTL_V3D_SUBMIT_TFU, &job->tfu);
+   job->tfu.flags |= DRM_V3D_SUBMIT_EXTENSION;
+   job->tfu.extensions = (uintptr_t)(void *)&ms;
 
-   if (!device->pdevice->caps.multisync && ret == 0)
-      ret = update_any_queue_sync(queue, job->tfu.out_sync);
+   /* We are using multisync so disable legacy single-sync interface */
+   job->tfu.in_sync = 0;
+   job->tfu.out_sync = 0;
+
+   int ret = v3d_ioctl(device->pdevice->render_fd,
+                       DRM_IOCTL_V3D_SUBMIT_TFU, &job->tfu);
 
    multisync_free(device, &ms);
    queue->last_job_syncs.first[V3DV_QUEUE_TFU] = false;
@@ -1260,6 +1112,7 @@ handle_csd_job(struct v3dv_queue *queue,
                struct v3dv_submit_sync_info *sync_info,
                bool signal_syncs)
 {
+   MESA_TRACE_FUNC();
    struct v3dv_device *device = queue->device;
 
    struct drm_v3d_submit_csd *submit = &job->csd.submit;
@@ -1286,43 +1139,35 @@ handle_csd_job(struct v3dv_queue *queue,
    assert(bo_idx == submit->bo_handle_count);
    submit->bo_handles = (uintptr_t)(void *)bo_handles;
 
-   const bool needs_sync = sync_info->wait_count || job->serialize;
-
    /* Replace single semaphore settings whenever our kernel-driver supports
     * multiple semaphore extension.
     */
    struct drm_v3d_multi_sync ms = { 0 };
-   if (device->pdevice->caps.multisync) {
-      set_multisync(&ms, sync_info, NULL, 0, NULL, device, job,
-                    V3DV_QUEUE_CSD, V3DV_QUEUE_CSD, V3D_CSD, signal_syncs);
-      if (!ms.base.id)
-         return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+   set_multisync(&ms, sync_info, NULL, 0, NULL, device, job,
+                 V3DV_QUEUE_CSD, V3DV_QUEUE_CSD, V3D_CSD, signal_syncs);
+   if (!ms.base.id)
+      return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-      submit->flags |= DRM_V3D_SUBMIT_EXTENSION;
-      submit->extensions = (uintptr_t)(void *)&ms;
-      /* Disable legacy sync interface when multisync extension is used */
-      submit->in_sync = 0;
-      submit->out_sync = 0;
-   } else {
-      uint32_t last_job_sync = queue->last_job_syncs.syncs[V3DV_QUEUE_ANY];
-      submit->in_sync = needs_sync ? last_job_sync : 0;
-      submit->out_sync = queue->last_job_syncs.syncs[V3DV_QUEUE_CSD];
-   }
+   submit->flags |= DRM_V3D_SUBMIT_EXTENSION;
+   submit->extensions = (uintptr_t)(void *)&ms;
+
+   /* We are using multisync so disable legacy single-sync interface */
+   submit->in_sync = 0;
+   submit->out_sync = 0;
+
    submit->perfmon_id = job->perf ?
       job->perf->kperfmon_ids[counter_pass_idx] : 0;
    queue->last_perfmon_id = submit->perfmon_id;
-   int ret = v3dv_ioctl(device->pdevice->render_fd,
-                        DRM_IOCTL_V3D_SUBMIT_CSD, submit);
+
+   int ret = v3d_ioctl(device->pdevice->render_fd,
+                       DRM_IOCTL_V3D_SUBMIT_CSD, submit);
 
    static bool warned = false;
    if (ret && !warned) {
-      fprintf(stderr, "Compute dispatch returned %s. Expect corruption.\n",
-              strerror(errno));
+      mesa_loge("Compute dispatch returned %s. Expect corruption.\n",
+                strerror(errno));
       warned = true;
    }
-
-   if (!device->pdevice->caps.multisync && ret == 0)
-      ret = update_any_queue_sync(queue, submit->out_sync);
 
    free(bo_handles);
 
@@ -1335,13 +1180,39 @@ handle_csd_job(struct v3dv_queue *queue,
    return VK_SUCCESS;
 }
 
+static void
+queue_apply_barrier_state(struct v3dv_job *job,
+                          struct v3dv_barrier_state *barrier)
+{
+   if (!v3dv_job_apply_barrier_state(job, barrier))
+      return;
+
+   if (job->type != V3DV_JOB_TYPE_GPU_CL)
+      return;
+
+   if (job->serialize &&
+       (barrier->bcl_buffer_access || barrier->bcl_image_access)) {
+      job->needs_bcl_sync = true;
+      barrier->bcl_buffer_access = barrier->bcl_image_access = 0;
+   }
+}
+
 static VkResult
 queue_handle_job(struct v3dv_queue *queue,
                  struct v3dv_job *job,
                  uint32_t counter_pass_idx,
+                 struct v3dv_barrier_state *barrier,
                  struct v3dv_submit_sync_info *sync_info,
                  bool signal_syncs)
 {
+   if (barrier)
+      queue_apply_barrier_state(job, barrier);
+
+   if (unlikely(V3D_DBG(SYNC))) {
+      job->serialize = V3DV_BARRIER_ALL;
+      job->needs_bcl_sync = job->type == V3DV_JOB_TYPE_GPU_CL;
+   }
+
    switch (job->type) {
    case V3DV_JOB_TYPE_GPU_CL:
       return handle_cl_job(queue, job, counter_pass_idx, sync_info, signal_syncs);
@@ -1360,7 +1231,7 @@ queue_handle_job(struct v3dv_queue *queue,
    case V3DV_JOB_TYPE_CPU_TIMESTAMP_QUERY:
       return handle_timestamp_query_cpu_job(queue, job, sync_info, signal_syncs);
    default:
-      unreachable("Unhandled job type");
+      UNREACHABLE("Unhandled job type");
    }
 }
 
@@ -1374,7 +1245,7 @@ queue_create_noop_job(struct v3dv_queue *queue)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    v3dv_job_init(queue->noop_job, V3DV_JOB_TYPE_GPU_CL, device, NULL, -1);
 
-   v3dv_X(device, job_emit_noop)(queue->noop_job);
+   v3d_X((&device->devinfo), job_emit_noop)(queue->noop_job);
 
    /* We use no-op jobs to signal semaphores/fences. These jobs needs to be
     * serialized across all hw queues to comply with Vulkan's signal operation
@@ -1399,7 +1270,7 @@ queue_submit_noop_job(struct v3dv_queue *queue,
    }
 
    assert(queue->noop_job);
-   return queue_handle_job(queue, queue->noop_job, counter_pass_idx,
+   return queue_handle_job(queue, queue->noop_job, counter_pass_idx, NULL,
                            sync_info, signal_syncs);
 }
 
@@ -1407,6 +1278,7 @@ VkResult
 v3dv_queue_driver_submit(struct vk_queue *vk_queue,
                          struct vk_queue_submit *submit)
 {
+   MESA_TRACE_FUNC();
    struct v3dv_queue *queue = container_of(vk_queue, struct v3dv_queue, vk);
    VkResult result;
 
@@ -1420,56 +1292,71 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
    for (int i = 0; i < V3DV_QUEUE_COUNT; i++)
       queue->last_job_syncs.first[i] = true;
 
-   /* If we do not have multisync we need to ensure we accumulate any wait
-    * semaphores into our QUEUE_ANY syncobj so we can handle waiting on
-    * external semaphores.
-    */
-   if (!queue->device->pdevice->caps.multisync) {
-      result =
-         process_singlesync_waits(queue, sync_info.wait_count, sync_info.waits);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-
+   struct v3dv_barrier_state pending_barrier = { 0 };
+   struct v3dv_job *first_suspend_job = NULL;
+   struct v3dv_job *current_suspend_job = NULL;
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       struct v3dv_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i], struct v3dv_cmd_buffer, vk);
       list_for_each_entry_safe(struct v3dv_job, job,
                                &cmd_buffer->jobs, list_link) {
+         if (job->suspending) {
+            job = v3d_X((&job->device->devinfo),
+                         cmd_buffer_prepare_suspend_job_for_submit)(job);
+            if (!job)
+               return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         }
 
-         result = queue_handle_job(queue, job, submit->perf_pass_index,
-                                   &sync_info, false);
-         if (result != VK_SUCCESS)
-            return result;
+         if (job->suspending && !job->resuming) {
+            assert(!first_suspend_job);
+            assert(!current_suspend_job);
+            first_suspend_job = job;
+         }
+
+         if (job->resuming) {
+            assert(first_suspend_job);
+            assert(current_suspend_job);
+            v3d_X((&job->device->devinfo), job_patch_resume_address)(first_suspend_job,
+                                                          current_suspend_job,
+                                                          job);
+            current_suspend_job = NULL;
+         }
+
+         if (job->suspending) {
+            current_suspend_job = job;
+         } else {
+            assert(!current_suspend_job);
+            struct v3dv_job *submit_job = first_suspend_job ?
+                                          first_suspend_job : job;
+            result =
+               queue_handle_job(queue, submit_job, submit->perf_pass_index,
+                                &pending_barrier, &sync_info, false);
+
+            if (result != VK_SUCCESS)
+               return result;
+
+            first_suspend_job = NULL;
+         }
       }
 
-      /* If the command buffer ends with a barrier we need to consume it now.
-       *
-       * FIXME: this will drain all hw queues. Instead, we could use the pending
-       * barrier state to limit the queues we serialize against.
+      /* If the command buffer ends with a barrier, save the pending barrier
+       * state so we can apply it on the next command buffer.
        */
-      if (cmd_buffer->state.barrier.dst_mask) {
-         result = queue_submit_noop_job(queue, submit->perf_pass_index,
-                                        &sync_info, false);
-         if (result != VK_SUCCESS)
-            return result;
-      }
+      v3dv_merge_barrier_state(&pending_barrier, &cmd_buffer->state.barrier);
    }
+
+   assert(!first_suspend_job);
+   assert(!current_suspend_job);
 
    /* Handle signaling now */
    if (submit->signal_count > 0) {
-      if (queue->device->pdevice->caps.multisync) {
-         /* Finish by submitting a no-op job that synchronizes across all queues.
-          * This will ensure that the signal semaphores don't get triggered until
-          * all work on any queue completes. See Vulkan's signal operation order
-          * requirements.
-          */
-         return queue_submit_noop_job(queue, submit->perf_pass_index,
-                                      &sync_info, true);
-      } else {
-         return process_singlesync_signals(queue, sync_info.signal_count,
-                                           sync_info.signals);
-      }
+      /* Finish by submitting a no-op job that synchronizes across all queues.
+       * This will ensure that the signal semaphores don't get triggered until
+       * all work on any queue completes. See Vulkan's signal operation order
+       * requirements.
+       */
+      return queue_submit_noop_job(queue, submit->perf_pass_index,
+                                   &sync_info, true);
    }
 
    return VK_SUCCESS;

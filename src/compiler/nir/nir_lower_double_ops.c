@@ -24,6 +24,7 @@
 
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_softfloat.h"
 
 #include <float.h>
 #include <math.h>
@@ -83,6 +84,33 @@ get_signed_inf(nir_builder *b, nir_def *zero)
    return nir_pack_64_2x32_split(b, nir_imm_int(b, 0), inf_hi);
 }
 
+/* Return a correctly signed zero based on src, if we care. */
+static nir_def *
+get_signed_zero(nir_builder *b, nir_def *src)
+{
+   nir_def *zero;
+   if (b->fp_math_ctrl & nir_fp_preserve_signed_zero) {
+      nir_def *hi = nir_unpack_64_2x32_split_y(b, src);
+      nir_def *sign = nir_iand_imm(b, hi, 0x80000000);
+      zero = nir_pack_64_2x32_split(b, nir_imm_int(b, 0), sign);
+   } else {
+      zero = nir_imm_double(b, 0.0f);
+   }
+
+   return zero;
+}
+
+static nir_def *
+preserve_nan(nir_builder *b, nir_def *src, nir_def *res)
+{
+   if (b->fp_math_ctrl & nir_fp_preserve_nan) {
+      nir_def *is_nan = nir_fneu(b, src, src);
+      return nir_bcsel(b, is_nan, src, res);
+   }
+
+   return res;
+}
+
 /*
  * Generates the correctly-signed infinity if the source was zero, and flushes
  * the result to 0 if the source was infinity or the calculated exponent was
@@ -93,13 +121,14 @@ static nir_def *
 fix_inv_result(nir_builder *b, nir_def *res, nir_def *src,
                nir_def *exp)
 {
-   /* If the exponent is too small or the original input was infinity/NaN,
+   /* If the exponent is too small or the original input was infinity,
     * force the result to 0 (flush denorms) to avoid the work of handling
-    * denorms properly. Note that this doesn't preserve positive/negative
-    * zeros, but GLSL doesn't require it.
+    * denorms properly. If we are asked to preserve NaN, do so, otherwise
+    * we return the flushed result for it.
     */
    res = nir_bcsel(b, nir_ior(b, nir_ile_imm(b, exp, 0), nir_feq_imm(b, nir_fabs(b, src), INFINITY)),
-                   nir_imm_double(b, 0.0f), res);
+                   get_signed_zero(b, src), res);
+   res = preserve_nan(b, src, res);
 
    /* If the original input was 0, generate the correctly-signed infinity */
    res = nir_bcsel(b, nir_fneu_imm(b, src, 0.0f),
@@ -286,24 +315,32 @@ lower_sqrt_rsq(nir_builder *b, nir_def *src, bool sqrt)
 
    if (sqrt) {
       /* Here, the special cases we need to handle are
-       * 0 -> 0 and
+       * 0 -> 0 (sign preserving)
        * +inf -> +inf
+       * -inf -> NaN
+       * NaN -> NaN
        */
-      const bool preserve_denorms =
-         b->shader->info.float_controls_execution_mode &
-         FLOAT_CONTROLS_DENORM_PRESERVE_FP64;
+      /* Denorm flushing/preserving isn't part of the per-instruction bits, so
+       * check the execution mode for it.
+       */
+      uint32_t shader_exec_mode = b->shader->info.float_controls_execution_mode;
       nir_def *src_flushed = src;
-      if (!preserve_denorms) {
+      if (!nir_is_denorm_preserve(shader_exec_mode, 64)) {
          src_flushed = nir_bcsel(b,
                                  nir_flt_imm(b, nir_fabs(b, src), DBL_MIN),
-                                 nir_imm_double(b, 0.0),
+                                 get_signed_zero(b, src),
                                  src);
       }
       res = nir_bcsel(b, nir_ior(b, nir_feq_imm(b, src_flushed, 0.0), nir_feq_imm(b, src, INFINITY)),
                       src_flushed, res);
+      res = preserve_nan(b, src, res);
    } else {
       res = fix_inv_result(b, res, src, new_exp);
    }
+
+   if (b->fp_math_ctrl & nir_fp_preserve_nan)
+      res = nir_bcsel(b, nir_feq_imm(b, src, -INFINITY),
+                      nir_imm_double(b, NAN), res);
 
    return res;
 }
@@ -351,7 +388,7 @@ lower_trunc(nir_builder *b, nir_def *src)
 
    return nir_bcsel(b,
                     nir_ilt_imm(b, unbiased_exp, 0),
-                    nir_imm_double(b, 0.0),
+                    get_signed_zero(b, src),
                     nir_bcsel(b, nir_ige_imm(b, unbiased_exp, 53),
                               src,
                               nir_pack_64_2x32_split(b,
@@ -405,9 +442,10 @@ lower_round_even(nir_builder *b, nir_def *src)
    nir_def *sign = nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, src),
                                 1ull << 31);
 
-   b->exact = true;
+   unsigned old_fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact;
    nir_def *res = nir_fsub(b, nir_fadd(b, nir_fabs(b, src), two52), two52);
-   b->exact = false;
+   b->fp_math_ctrl = old_fp_math_ctrl;
 
    return nir_bcsel(b, nir_flt(b, nir_fabs(b, src), two52),
                     nir_pack_64_2x32_split(b, nir_unpack_64_2x32_split_x(b, res),
@@ -453,22 +491,35 @@ lower_mod(nir_builder *b, nir_def *src0, nir_def *src1)
 static nir_def *
 lower_minmax(nir_builder *b, nir_op cmp, nir_def *src0, nir_def *src1)
 {
-   b->exact = true;
    nir_def *src1_is_nan = nir_fneu(b, src1, src1);
    nir_def *cmp_res = nir_build_alu2(b, cmp, src0, src1);
-   b->exact = false;
    nir_def *take_src0 = nir_ior(b, src1_is_nan, cmp_res);
+
+   /* IEEE-754-2019 requires that fmin/fmax compare -0 < 0, but -0 and 0 are
+    * indistinguishable for flt/fge. So, we fix up signed zeroes.
+    */
+   if (b->fp_math_ctrl & nir_fp_preserve_signed_zero) {
+      nir_def *src0_is_negzero = nir_ieq_imm(b, src0, 1ull << 63);
+      nir_def *src1_is_poszero = nir_ieq_imm(b, src1, 0x0);
+      nir_def *neg_pos_zero = nir_iand(b, src0_is_negzero, src1_is_poszero);
+
+      if (cmp == nir_op_flt) {
+         take_src0 = nir_ior(b, take_src0, neg_pos_zero);
+      } else {
+         assert(cmp == nir_op_fge);
+         take_src0 = nir_iand(b, take_src0, nir_inot(b, neg_pos_zero));
+      }
+   }
+
    return nir_bcsel(b, take_src0, src0, src1);
 }
 
 static nir_def *
 lower_sat(nir_builder *b, nir_def *src)
 {
-   b->exact = true;
    /* This will get lowered again if nir_lower_dminmax is set */
    nir_def *sat = nir_fclamp(b, src, nir_imm_double(b, 0),
                              nir_imm_double(b, 1));
-   b->exact = false;
    return sat;
 }
 
@@ -487,14 +538,14 @@ lower_doubles_instr_to_soft(nir_builder *b, nir_alu_instr *instr,
    switch (instr->op) {
    case nir_op_f2i64:
       if (instr->src[0].src.ssa->bit_size != 64)
-         return false;
+         return NULL;
       name = "__fp64_to_int64";
       mangled_name = "__fp64_to_int64(u641;";
       return_type = glsl_int64_t_type();
       break;
    case nir_op_f2u64:
       if (instr->src[0].src.ssa->bit_size != 64)
-         return false;
+         return NULL;
       name = "__fp64_to_uint64";
       mangled_name = "__fp64_to_uint64(u641;";
       break;
@@ -617,7 +668,7 @@ lower_doubles_instr_to_soft(nir_builder *b, nir_alu_instr *instr,
       return_type = glsl_bool_type();
       break;
    default:
-      return false;
+      return NULL;
    }
 
    assert(softfp64 != NULL);
@@ -634,24 +685,7 @@ lower_doubles_instr_to_soft(nir_builder *b, nir_alu_instr *instr,
       assert(func);
    }
 
-   nir_def *params[4] = {
-      NULL,
-   };
-
-   nir_variable *ret_tmp =
-      nir_local_variable_create(b->impl, return_type, "return_tmp");
-   nir_deref_instr *ret_deref = nir_build_deref_var(b, ret_tmp);
-   params[0] = &ret_deref->def;
-
-   assert(nir_op_infos[instr->op].num_inputs + 1 == func->num_params);
-   for (unsigned i = 0; i < nir_op_infos[instr->op].num_inputs; i++) {
-      assert(i + 1 < ARRAY_SIZE(params));
-      params[i + 1] = nir_mov_alu(b, instr->src[i], 1);
-   }
-
-   nir_inline_function_impl(b, func->impl, params, NULL);
-
-   return nir_load_deref(b, ret_deref);
+   return nir_lower_softfloat_func(b, instr, func, return_type);
 }
 
 nir_lower_doubles_options
@@ -729,6 +763,9 @@ lower_doubles_instr(nir_builder *b, nir_instr *instr, void *_data)
    const nir_lower_doubles_options options = data->options;
    nir_alu_instr *alu = nir_instr_as_alu(instr);
 
+   /* Easier to set it here than pass it around all over ther place. */
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+
    nir_def *soft_def =
       lower_doubles_instr_to_soft(b, alu, data->softfp64, options);
    if (soft_def)
@@ -779,11 +816,11 @@ lower_doubles_instr(nir_builder *b, nir_instr *instr, void *_data)
       case nir_op_fmax:
          return lower_minmax(b, nir_op_fge, src, src1);
       default:
-         unreachable("unhandled opcode");
+         UNREACHABLE("unhandled opcode");
       }
    }
    default:
-      unreachable("unhandled opcode");
+      UNREACHABLE("unhandled opcode");
    }
 }
 
@@ -807,18 +844,14 @@ nir_lower_doubles_impl(nir_function_impl *impl,
       /* Indices are completely messed up now */
       nir_index_ssa_defs(impl);
 
-      nir_metadata_preserve(impl, nir_metadata_none);
+      nir_progress(true, impl, nir_metadata_none);
 
       /* And we have deref casts we need to clean up thanks to function
        * inlining.
        */
       nir_opt_deref_impl(impl);
-   } else if (progress) {
-      nir_metadata_preserve(impl, nir_metadata_block_index |
-                                     nir_metadata_dominance);
-   } else {
-      nir_metadata_preserve(impl, nir_metadata_all);
-   }
+   } else
+      nir_progress(progress, impl, nir_metadata_control_flow);
 
    return progress;
 }

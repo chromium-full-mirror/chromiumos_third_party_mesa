@@ -27,7 +27,7 @@
 #include "vk_cmd_queue.h"
 #include "vk_graphics_state.h"
 #include "vk_log.h"
-#include "vk_meta.h"
+#include "vk_meta_object_list.h"
 #include "vk_object.h"
 #include "util/list.h"
 #include "util/u_dynarray.h"
@@ -70,7 +70,7 @@ struct vk_command_buffer_ops {
     * set by `vk_common_AllocateCommandBuffers()` and the driver must not rely
     * on it until `vkBeginCommandBuffer()` time.
     */
-   VkResult (*create)(struct vk_command_pool *,
+   VkResult (*create)(struct vk_command_pool *, VkCommandBufferLevel,
                       struct vk_command_buffer **);
 
    /** Resets the command buffer
@@ -101,6 +101,13 @@ enum mesa_vk_command_buffer_state {
 /* this needs spec fixes */
 #define MESA_VK_SHADER_STAGE_WORKGRAPH_HACK_BIT_FIXME (1<<30)
 VkShaderStageFlags vk_shader_stages_from_bind_point(VkPipelineBindPoint pipelineBindPoint);
+
+/* Internal version of VK_SHADER_STAGE_ALL which only includes valid bits. */
+#define MESA_VK_SHADER_STAGE_ALL (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT |              \
+                                  VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |        \
+                                  VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |      \
+                                  VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR | \
+                                  VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)
 
 struct vk_command_buffer {
    struct vk_object_base base;
@@ -185,10 +192,29 @@ struct vk_command_buffer {
    struct vk_attachment_state _attachments[8];
 
    VkRenderPassSampleLocationsBeginInfoEXT *pass_sample_locations;
+
+   /**
+    * Bitmask of shader stages bound via a vk_pipeline since the last call to
+    * vkBindShadersEXT().
+    *
+    * Used by the common vk_pipeline implementation
+    */
+   VkShaderStageFlags pipeline_shader_stages;
 };
 
 VK_DEFINE_HANDLE_CASTS(vk_command_buffer, base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+
+struct vk_command_buffer_init_params {
+   struct vk_command_pool *pool;
+   const struct vk_command_buffer_ops *ops;
+   VkCommandBufferLevel level;
+   bool needs_cmd_queue;
+};
+
+VkResult MUST_CHECK
+vk_command_buffer_init_with_params(struct vk_command_buffer *command_buffer,
+                                   struct vk_command_buffer_init_params *params);
 
 VkResult MUST_CHECK
 vk_command_buffer_init(struct vk_command_pool *pool,

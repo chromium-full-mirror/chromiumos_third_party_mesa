@@ -56,6 +56,9 @@ public:
       this->data_enter = ir_set;
    }
 
+   ir_validate(const ir_validate &) = delete;
+   ir_validate & operator=(const ir_validate &) = delete;
+
    ~ir_validate()
    {
       _mesa_set_destroy(this->ir_set, NULL);
@@ -240,7 +243,7 @@ ir_validate::visit_enter(ir_function *ir)
    /* Verify that all of the things stored in the list of signatures are,
     * in fact, function signatures.
     */
-   foreach_in_list(ir_instruction, sig, &ir->signatures) {
+   ir_foreach_in_list(ir_instruction, sig, &ir->signatures) {
       if (sig->ir_type != ir_type_function_signature) {
 	 printf("Non-signature in signature list of function `%s'\n",
 		ir->name);
@@ -254,8 +257,6 @@ ir_validate::visit_enter(ir_function *ir)
 ir_visitor_status
 ir_validate::visit_leave(ir_function *ir)
 {
-   assert(ralloc_parent(ir->name) == ir);
-
    this->current_function = NULL;
    return visit_continue;
 }
@@ -694,12 +695,52 @@ ir_validate::visit_leave(ir_expression *ir)
       assert(glsl_type_is_double(ir->operands[0]->type));
       assert(glsl_type_is_boolean(ir->type));
       break;
+   case ir_unop_u2f16:
+      assert(ir->type->base_type == GLSL_TYPE_FLOAT16);
+      assert(glsl_type_is_uint_16_32(ir->operands[0]->type));
+      break;
+   case ir_unop_f162u:
+      assert(glsl_type_is_uint_16_32(ir->type));
+      assert(ir->operands[0]->type->base_type == GLSL_TYPE_FLOAT16);
+      break;
+   case ir_unop_i2f16:
+      assert(ir->type->base_type == GLSL_TYPE_FLOAT16);
+      assert(glsl_type_is_int_16_32(ir->operands[0]->type));
+      break;
+   case ir_unop_f162i:
+      assert(glsl_type_is_int_16_32(ir->type));
+      assert(ir->operands[0]->type->base_type == GLSL_TYPE_FLOAT16);
+      break;
+   case ir_unop_d2f16:
+      assert(ir->type->base_type == GLSL_TYPE_FLOAT16);
+      assert(glsl_type_is_double(ir->operands[0]->type));
+      break;
+   case ir_unop_f162d:
+      assert(glsl_type_is_double(ir->type));
+      assert(ir->operands[0]->type->base_type == GLSL_TYPE_FLOAT16);
+      break;
+   case ir_unop_u642f16:
+      assert(ir->type->base_type == GLSL_TYPE_FLOAT16);
+      assert(ir->operands[0]->type->base_type == GLSL_TYPE_UINT64);
+      break;
+   case ir_unop_f162u64:
+      assert(ir->type->base_type == GLSL_TYPE_UINT64);
+      assert(ir->operands[0]->type->base_type == GLSL_TYPE_FLOAT16);
+      break;
+   case ir_unop_i642f16:
+      assert(ir->type->base_type == GLSL_TYPE_FLOAT16);
+      assert(ir->operands[0]->type->base_type == GLSL_TYPE_INT64);
+      break;
+   case ir_unop_f162i64:
+      assert(ir->type->base_type == GLSL_TYPE_INT64);
+      assert(ir->operands[0]->type->base_type == GLSL_TYPE_FLOAT16);
+      break;
 
    case ir_unop_frexp_sig:
-      assert(glsl_type_is_float_32_64(ir->operands[0]->type));
+      assert(glsl_type_is_float_16_32_64(ir->operands[0]->type));
       break;
    case ir_unop_frexp_exp:
-      assert(glsl_type_is_float_32_64(ir->operands[0]->type));
+      assert(glsl_type_is_float_16_32_64(ir->operands[0]->type));
       assert(ir->type->base_type == GLSL_TYPE_INT);
       break;
    case ir_unop_subroutine_to_int:
@@ -849,7 +890,7 @@ ir_validate::visit_leave(ir_expression *ir)
 
    case ir_binop_ldexp:
       assert(ir->operands[0]->type == ir->type);
-      assert(glsl_type_is_float_32_64(ir->operands[0]->type));
+      assert(glsl_type_is_float_16_32_64(ir->operands[0]->type));
       assert(ir->operands[1]->type->base_type == GLSL_TYPE_INT);
       assert(glsl_get_components(ir->operands[0]->type) ==
              glsl_get_components(ir->operands[1]->type));
@@ -1003,14 +1044,6 @@ ir_validate::visit_leave(ir_swizzle *ir)
 ir_visitor_status
 ir_validate::visit(ir_variable *ir)
 {
-   /* An ir_variable is the one thing that can (and will) appear multiple times
-    * in an IR tree.  It is added to the hashtable so that it can be used
-    * in the ir_dereference_variable handler to ensure that a variable is
-    * declared before it is dereferenced.
-    */
-   if (ir->name && ir->is_name_ralloced())
-      assert(ralloc_parent(ir->name) == ir);
-
    _mesa_set_add(ir_set, ir);
 
    /* If a variable is an array, verify that the maximum array index is in
@@ -1132,8 +1165,8 @@ ir_validate::visit_enter(ir_call *ir)
       abort();
    }
 
-   const exec_node *formal_param_node = callee->parameters.get_head_raw();
-   const exec_node *actual_param_node = ir->actual_parameters.get_head_raw();
+   const ir_exec_node *formal_param_node = callee->parameters.get_head_raw();
+   const ir_exec_node *actual_param_node = ir->actual_parameters.get_head_raw();
    while (true) {
       if (formal_param_node->is_tail_sentinel()
           != actual_param_node->is_tail_sentinel()) {
@@ -1201,13 +1234,13 @@ check_node_type(ir_instruction *ir, void *data)
 }
 
 void
-validate_ir_tree(exec_list *instructions)
+validate_ir_tree(ir_exec_list *instructions)
 {
    /* We shouldn't have any reason to validate IR in a release build,
     * and it's half composed of assert()s anyway which wouldn't do
     * anything.
     */
-#ifndef DEBUG
+#if !MESA_DEBUG
    if (!debug_get_bool_option("GLSL_VALIDATE", false))
       return;
 #endif
@@ -1215,7 +1248,7 @@ validate_ir_tree(exec_list *instructions)
 
    v.run(instructions);
 
-   foreach_in_list(ir_instruction, ir, instructions) {
+   ir_foreach_in_list(ir_instruction, ir, instructions) {
       visit_tree(ir, check_node_type, NULL);
    }
 }

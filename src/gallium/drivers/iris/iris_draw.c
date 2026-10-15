@@ -1,26 +1,7 @@
 /*
  * Copyright © 2017 Intel Corporation
+ * SPDX-License-Identifier: MIT
  *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
- * and/or sell copies of the Software, and to permit persons to whom the
- * Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included
- * in all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
- * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- * DEALINGS IN THE SOFTWARE.
- */
-
-/**
  * @file iris_draw.c
  *
  * The main driver hooks for drawing and launching compute shaders.
@@ -36,8 +17,6 @@
 #include "util/u_inlines.h"
 #include "util/u_transfer.h"
 #include "util/u_upload_mgr.h"
-#include "intel/compiler/brw_compiler.h"
-#include "intel/compiler/brw_eu_defines.h"
 #include "compiler/shader_info.h"
 #include "iris_context.h"
 #include "iris_defines.h"
@@ -67,7 +46,6 @@ iris_update_draw_info(struct iris_context *ice,
 {
    struct iris_screen *screen = (struct iris_screen *)ice->ctx.screen;
    const struct intel_device_info *devinfo = screen->devinfo;
-   const struct brw_compiler *compiler = screen->compiler;
 
    if (ice->state.prim_mode != info->mode) {
       ice->state.prim_mode = info->mode;
@@ -88,7 +66,7 @@ iris_update_draw_info(struct iris_context *ice,
       ice->state.dirty |= IRIS_DIRTY_VF_TOPOLOGY;
 
       /* MULTI_PATCH TCS needs this for key->input_vertices */
-      if (compiler->use_tcs_multi_patch)
+      if (intel_use_tcs_multi_patch(devinfo))
          ice->state.stage_dirty |= IRIS_STAGE_DIRTY_UNCOMPILED_TCS;
 
       /* Flag constants dirty for gl_PatchVerticesIn if needed. */
@@ -149,7 +127,7 @@ iris_update_draw_parameters(struct iris_context *ice,
             ice->draw.params.baseinstance = info->start_instance;
             ice->draw.params_valid = true;
 
-            u_upload_data(ice->ctx.const_uploader, 0,
+            u_upload_data_ref(ice->ctx.const_uploader, 0,
                           sizeof(ice->draw.params), 4, &ice->draw.params,
                           &draw_params->offset, &draw_params->res);
          }
@@ -167,7 +145,7 @@ iris_update_draw_parameters(struct iris_context *ice,
          ice->draw.derived_params.drawid = drawid_offset;
          ice->draw.derived_params.is_indexed_draw = is_indexed_draw;
 
-         u_upload_data(ice->ctx.const_uploader, 0,
+         u_upload_data_ref(ice->ctx.const_uploader, 0,
                        sizeof(ice->draw.derived_params), 4,
                        &ice->draw.derived_params,
                        &derived_params->offset, &derived_params->res);
@@ -197,6 +175,14 @@ iris_simple_draw_vbo(struct iris_context *ice,
    batch->screen->vtbl.upload_render_state(ice, batch, draw, drawid_offset, indirect, sc);
 }
 
+static inline bool
+iris_use_draw_indirect_generation(const struct iris_screen *screen,
+                                  const struct pipe_draw_indirect_info *dindirect)
+{
+   return dindirect != NULL &&
+          dindirect->draw_count >= screen->driconf.generated_indirect_threshold;
+}
+
 static void
 iris_indirect_draw_vbo(struct iris_context *ice,
                        const struct pipe_draw_info *dinfo,
@@ -205,6 +191,7 @@ iris_indirect_draw_vbo(struct iris_context *ice,
                        const struct pipe_draw_start_count_bias *draw)
 {
    struct iris_batch *batch = &ice->batches[IRIS_BATCH_RENDER];
+   struct iris_screen *screen = batch->screen;
    struct pipe_draw_info info = *dinfo;
    struct pipe_draw_indirect_info indirect = *dindirect;
    const bool use_predicate =
@@ -218,7 +205,14 @@ iris_indirect_draw_vbo(struct iris_context *ice,
 
       iris_update_draw_parameters(ice, &info, drawid_offset, &indirect, draw);
 
-      batch->screen->vtbl.upload_indirect_render_state(ice, &info, &indirect, draw);
+      screen->vtbl.upload_indirect_render_state(ice, &info, &indirect, draw);
+   } else if (iris_use_draw_indirect_generation(screen, &indirect)) {
+      iris_batch_maybe_flush(batch, 1500);
+
+      iris_update_draw_parameters(ice, &info, drawid_offset, &indirect, draw);
+
+      screen->vtbl.upload_indirect_shader_render_state(
+         ice, &info, &indirect, draw);
    } else {
       iris_emit_buffer_barrier_for(batch, iris_resource_bo(indirect.buffer),
                                  IRIS_DOMAIN_VF_READ);
@@ -232,7 +226,7 @@ iris_indirect_draw_vbo(struct iris_context *ice,
 
       if (use_predicate) {
          /* Upload MI_PREDICATE_RESULT to GPR15.*/
-         batch->screen->vtbl.load_register_reg64(batch, CS_GPR(15), MI_PREDICATE_RESULT);
+         screen->vtbl.load_register_reg64(batch, CS_GPR(15), MI_PREDICATE_RESULT);
       }
 
       for (int i = 0; i < indirect.draw_count; i++) {
@@ -246,7 +240,7 @@ iris_indirect_draw_vbo(struct iris_context *ice,
 
       if (use_predicate) {
          /* Restore MI_PREDICATE_RESULT. */
-         batch->screen->vtbl.load_register_reg64(batch, MI_PREDICATE_RESULT, CS_GPR(15));
+         screen->vtbl.load_register_reg64(batch, MI_PREDICATE_RESULT, CS_GPR(15));
       }
    }
 
@@ -294,8 +288,8 @@ iris_draw_vbo(struct pipe_context *ctx, const struct pipe_draw_info *info,
    iris_update_compiled_shaders(ice);
 
    if (ice->state.dirty & IRIS_DIRTY_RENDER_RESOLVES_AND_FLUSHES) {
-      bool draw_aux_buffer_disabled[BRW_MAX_DRAW_BUFFERS] = { };
-      for (gl_shader_stage stage = 0; stage < MESA_SHADER_COMPUTE; stage++) {
+      bool draw_aux_buffer_disabled[IRIS_MAX_DRAW_BUFFERS] = { };
+      for (mesa_shader_stage stage = 0; stage < MESA_SHADER_COMPUTE; stage++) {
          if (ice->shaders.prog[stage])
             iris_predraw_resolve_inputs(ice, batch, draw_aux_buffer_disabled,
                                         stage, true);
@@ -304,11 +298,23 @@ iris_draw_vbo(struct pipe_context *ctx, const struct pipe_draw_info *info,
    }
 
    if (ice->state.dirty & IRIS_DIRTY_RENDER_MISC_BUFFER_FLUSHES) {
-      for (gl_shader_stage stage = 0; stage < MESA_SHADER_COMPUTE; stage++)
+      for (mesa_shader_stage stage = 0; stage < MESA_SHADER_COMPUTE; stage++)
          iris_predraw_flush_buffers(ice, batch, stage);
    }
 
-   iris_binder_reserve_3d(ice);
+   /* If we're going to use the generation shader, we need to allocate a
+    * binding table entry for it on <= Gfx9 because that platform does not
+    * have a null-rendertarget bit in the send message to the render cache,
+    * the EOT message might pollute later writes to the actual RT of the
+    * draws.
+    *
+    * The generation will call iris_binder_reserve_3d() after the generation
+    * draw call.
+    */
+   if (iris_use_draw_indirect_generation(screen, indirect) && devinfo->ver <= 9)
+      iris_binder_reserve_gen(ice);
+   else
+      iris_binder_reserve_3d(ice);
 
    batch->screen->vtbl.update_binder_address(batch, &ice->state.binder);
 
@@ -351,7 +357,7 @@ iris_update_grid_size_resource(struct iris_context *ice,
       grid_updated = true;
    } else if (memcmp(ice->state.last_grid, grid->grid, sizeof(grid->grid)) != 0) {
       memcpy(ice->state.last_grid, grid->grid, sizeof(grid->grid));
-      u_upload_data(ice->state.dynamic_uploader, 0, sizeof(grid->grid), 4,
+      u_upload_data_ref(ice->state.dynamic_uploader, 0, sizeof(grid->grid), 4,
                     grid->grid, &grid_ref->offset, &grid_ref->res);
       grid_updated = true;
    }
@@ -367,7 +373,7 @@ iris_update_grid_size_resource(struct iris_context *ice,
    struct iris_bo *grid_bo = iris_resource_bo(grid_ref->res);
 
    void *surf_map = NULL;
-   u_upload_alloc(ice->state.surface_uploader, 0, isl_dev->ss.size,
+   u_upload_alloc_ref(ice->state.surface_uploader, 0, isl_dev->ss.size,
                   isl_dev->ss.align, &state_ref->offset, &state_ref->res,
                   &surf_map);
    state_ref->offset +=
@@ -377,6 +383,7 @@ iris_update_grid_size_resource(struct iris_context *ice,
                          .size_B = sizeof(grid->grid),
                          .format = ISL_FORMAT_RAW,
                          .stride_B = 1,
+                         .usage = ISL_SURF_USAGE_CONSTANT_BUFFER_BIT,
                          .mocs = iris_mocs(grid_bo, isl_dev,
                                            ISL_SURF_USAGE_CONSTANT_BUFFER_BIT));
 
@@ -426,10 +433,11 @@ iris_launch_grid(struct pipe_context *ctx, const struct pipe_grid_info *grid)
    iris_binder_reserve_compute(ice);
    batch->screen->vtbl.update_binder_address(batch, &ice->state.binder);
 
-   if (ice->state.compute_predicate) {
-      batch->screen->vtbl.load_register_mem64(batch, MI_PREDICATE_RESULT,
-                                    ice->state.compute_predicate, 0);
-      ice->state.compute_predicate = NULL;
+   if (ice->state.compute_predicate.bo) {
+      batch->screen->vtbl.load_register_mem32(batch, MI_PREDICATE_RESULT,
+                                    ice->state.compute_predicate.bo,
+                                    (uint32_t) ice->state.compute_predicate.offset);
+      ice->state.compute_predicate.bo = NULL;
    }
 
    iris_handle_always_flush_cache(batch);

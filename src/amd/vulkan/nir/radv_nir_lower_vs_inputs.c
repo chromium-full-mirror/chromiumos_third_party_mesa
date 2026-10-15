@@ -1,40 +1,24 @@
 /*
  * Copyright © 2023 Valve Corporation
  *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
- * and/or sell copies of the Software, and to permit persons to whom the
- * Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice (including the next
- * paragraph) shall be included in all copies or substantial portions of the
- * Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
- * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
- * IN THE SOFTWARE.
+ * SPDX-License-Identifier: MIT
  */
 
+#include "ac_gpu_info.h"
 #include "ac_nir.h"
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_deref.h"
 #include "radv_constants.h"
 #include "radv_nir.h"
-#include "radv_private.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
 
 typedef struct {
    const struct radv_shader_args *args;
    const struct radv_shader_info *info;
-   const struct radv_pipeline_key *pl_key;
-   const struct radeon_info *rad_info;
+   const struct radv_graphics_state_key *gfx_state;
+   const struct radeon_info *gpu_info;
 } lower_vs_inputs_state;
 
 static nir_def *
@@ -43,9 +27,9 @@ lower_load_vs_input_from_prolog(nir_builder *b, nir_intrinsic_instr *intrin, low
    nir_src *offset_src = nir_get_io_offset_src(intrin);
    assert(nir_src_is_const(*offset_src));
 
-   const unsigned base = nir_intrinsic_base(intrin);
+   const nir_io_semantics io_sem = nir_intrinsic_io_semantics(intrin);
    const unsigned base_offset = nir_src_as_uint(*offset_src);
-   const unsigned driver_location = base + base_offset - VERT_ATTRIB_GENERIC0;
+   const unsigned location = io_sem.location + base_offset - VERT_ATTRIB_GENERIC0;
    const unsigned component = nir_intrinsic_component(intrin);
    const unsigned bit_size = intrin->def.bit_size;
    const unsigned num_components = intrin->def.num_components;
@@ -56,12 +40,12 @@ lower_load_vs_input_from_prolog(nir_builder *b, nir_intrinsic_instr *intrin, low
    const unsigned arg_bit_size = MAX2(bit_size, 32);
 
    unsigned num_input_args = 1;
-   nir_def *input_args[2] = {ac_nir_load_arg(b, &s->args->ac, s->args->vs_inputs[driver_location]), NULL};
+   nir_def *input_args[2] = {ac_nir_load_arg(b, &s->args->ac, s->args->vs_inputs[location]), NULL};
    if (component * 32 + arg_bit_size * num_components > 128) {
       assert(bit_size == 64);
 
       num_input_args++;
-      input_args[1] = ac_nir_load_arg(b, &s->args->ac, s->args->vs_inputs[driver_location + 1]);
+      input_args[1] = ac_nir_load_arg(b, &s->args->ac, s->args->vs_inputs[location + 1]);
    }
 
    nir_def *extracted = nir_extract_bits(b, input_args, num_input_args, component * 32, num_components, arg_bit_size);
@@ -81,7 +65,7 @@ lower_load_vs_input_from_prolog(nir_builder *b, nir_intrinsic_instr *intrin, low
 static nir_def *
 calc_vs_input_index_instance_rate(nir_builder *b, unsigned location, lower_vs_inputs_state *s)
 {
-   const uint32_t divisor = s->pl_key->vs.instance_rate_divisors[location];
+   const uint32_t divisor = s->gfx_state->vi.instance_rate_divisors[location];
    nir_def *start_instance = nir_load_base_instance(b);
 
    if (divisor == 0)
@@ -94,7 +78,7 @@ calc_vs_input_index_instance_rate(nir_builder *b, unsigned location, lower_vs_in
 static nir_def *
 calc_vs_input_index(nir_builder *b, unsigned location, lower_vs_inputs_state *s)
 {
-   if (s->pl_key->vs.instance_rate_inputs & BITFIELD_BIT(location))
+   if (s->gfx_state->vi.instance_rate_inputs & BITFIELD_BIT(location))
       return calc_vs_input_index_instance_rate(b, location, s);
 
    return nir_iadd(b, nir_load_first_vertex(b), nir_load_vertex_id_zero_base(b));
@@ -200,27 +184,75 @@ adjust_vertex_fetch_alpha(nir_builder *b, enum ac_vs_input_alpha_adjust alpha_ad
    return alpha;
 }
 
-static nir_def *
-lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin, lower_vs_inputs_state *s)
+static enum pipe_format
+adjust_format(const enum pipe_format attrib_format)
+{
+   if (util_format_get_max_channel_size(attrib_format) <= 32)
+      return attrib_format;
+
+   const struct util_format_description *f = util_format_description(attrib_format);
+
+   /* 1x 64-bit channel ~ 2x 32-bit channel */
+   if (f->nr_channels == 1)
+      return PIPE_FORMAT_R32G32_UINT;
+
+   /* 2x 64-bit channel ~ 4x 32-bit channel */
+   return PIPE_FORMAT_R32G32B32A32_UINT;
+}
+
+static bool
+location_is_64bit(const unsigned loc, const lower_vs_inputs_state *const s)
+{
+   if (!(s->gfx_state->vi.attributes_valid & (1 << loc)))
+      return false;
+
+   const enum pipe_format f = s->gfx_state->vi.vertex_attribute_formats[loc];
+   return util_format_get_max_channel_size(f) == 64;
+}
+
+static unsigned
+location_from_intrinsic(nir_intrinsic_instr *intrin, const lower_vs_inputs_state *const s, unsigned *is_high_dvec2)
 {
    nir_src *offset_src = nir_get_io_offset_src(intrin);
    assert(nir_src_is_const(*offset_src));
 
-   const unsigned base = nir_intrinsic_base(intrin);
+   const nir_io_semantics io_sem = nir_intrinsic_io_semantics(intrin);
    const unsigned base_offset = nir_src_as_uint(*offset_src);
-   const unsigned location = base + base_offset - VERT_ATTRIB_GENERIC0;
-   const unsigned bit_size = intrin->def.bit_size;
-   const unsigned dest_num_components = intrin->def.num_components;
+   const unsigned loc = io_sem.location + base_offset - VERT_ATTRIB_GENERIC0;
 
-   /* Convert the component offset to bit_size units.
-    * (Intrinsic component offset is in 32-bit units.)
+   /* Check whether the current slot is the high part of a 64-bit input.
+    * If so, use the low part of the 64-bit input as location.
     *
+    * See VK spec 15.1.5 "Component Assignment":
     * Small bitsize inputs consume the same space as 32-bit inputs,
     * but 64-bit inputs consume twice as many.
     * 64-bit variables must not have a component of 1 or 3.
-    * (See VK spec 15.1.5 "Component Assignment")
     */
-   const unsigned component = nir_intrinsic_component(intrin) / (MAX2(32, bit_size) / 32);
+   if (loc > 0 && location_is_64bit(loc - 1, s)) {
+      *is_high_dvec2 = 1;
+      return loc - 1;
+   }
+
+   *is_high_dvec2 = 0;
+   return loc;
+}
+
+static nir_def *
+lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin, lower_vs_inputs_state *s)
+{
+   unsigned high_dvec2 = 0;
+   const unsigned location = location_from_intrinsic(intrin, s, &high_dvec2);
+   const unsigned bit_size = intrin->def.bit_size;
+   assert(bit_size <= 32);
+   const unsigned dest_num_components = intrin->def.num_components;
+
+   if (!(s->gfx_state->vi.attributes_valid & (1 << location))) {
+      /* Return early for unassigned attribute reads. */
+      return nir_imm_zero(b, intrin->def.num_components, intrin->def.bit_size);
+   }
+
+   /* Intrinsic component offset is in 32-bit units. */
+   const unsigned component = nir_intrinsic_component(intrin);
 
    /* Bitmask of components in bit_size units
     * of the current input load that are actually used.
@@ -233,19 +265,20 @@ lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin, lower_vs_inputs
    if (!dest_use_mask)
       return nir_undef(b, dest_num_components, bit_size);
 
-   const uint32_t attrib_binding = s->pl_key->vs.vertex_attribute_bindings[location];
-   const uint32_t attrib_offset = s->pl_key->vs.vertex_attribute_offsets[location];
-   const uint32_t attrib_stride = s->pl_key->vs.vertex_attribute_strides[location];
-   const enum pipe_format attrib_format = s->pl_key->vs.vertex_attribute_formats[location];
+   const uint32_t attrib_binding = s->gfx_state->vi.vertex_attribute_bindings[location];
+   const uint32_t attrib_offset = s->gfx_state->vi.vertex_attribute_offsets[location];
+   const uint32_t attrib_stride = s->gfx_state->vi.vertex_attribute_strides[location];
+   const enum pipe_format attrib_format = adjust_format(s->gfx_state->vi.vertex_attribute_formats[location]);
    const struct util_format_description *f = util_format_description(attrib_format);
-   const struct ac_vtx_format_info *vtx_info =
-      ac_get_vtx_format_info(s->rad_info->gfx_level, s->rad_info->family, attrib_format);
+   const struct ac_vtx_format_info *vtx_info = ac_get_vtx_format_info(
+      s->gpu_info->gfx_level, s->gpu_info->compiler_info.has_vtx_format_alpha_adjust_bug, attrib_format);
    const unsigned binding_index = s->info->vs.use_per_attribute_vb_descs ? location : attrib_binding;
-   const unsigned desc_index = util_bitcount(s->info->vs.vb_desc_usage_mask & u_bit_consecutive(0, binding_index));
+   const unsigned desc_index = util_bitcount(s->info->vs.vb_desc_usage_mask & BITFIELD_MASK(binding_index));
 
    nir_def *vertex_buffers_arg = ac_nir_load_arg(b, &s->args->ac, s->args->ac.vertex_buffers);
-   nir_def *vertex_buffers = nir_pack_64_2x32_split(b, vertex_buffers_arg, nir_imm_int(b, s->rad_info->address32_hi));
-   nir_def *descriptor = nir_load_smem_amd(b, 4, vertex_buffers, nir_imm_int(b, desc_index * 16));
+   nir_def *vertex_buffers = nir_pack_64_2x32_split(b, vertex_buffers_arg, nir_imm_int(b, s->gpu_info->address32_hi));
+   nir_def *descriptor =
+      ac_nir_load_smem(b, 4, vertex_buffers, nir_imm_int(b, desc_index * 16), 4, ACCESS_CAN_SPECULATE);
    nir_def *base_index = calc_vs_input_index(b, location, s);
    nir_def *zero = nir_imm_int(b, 0);
 
@@ -265,14 +298,16 @@ lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin, lower_vs_inputs
     * Beneficial because the backend may be able to emit fewer HW instructions.
     * Only possible with array formats.
     */
-   const unsigned first_used_channel = first_used_swizzled_channel(f, dest_use_mask, false);
+   const unsigned first_used_channel =
+      needs_swizzle ? first_used_swizzled_channel(f, dest_use_mask, false) : (ffs(dest_use_mask) - 1);
    const unsigned skipped_start = f->is_array ? first_used_channel : 0;
 
    /* Number of channels we actually use and load.
     * Don't shrink the format here because this might allow the backend to
     * emit fewer (but larger than needed) HW instructions.
     */
-   const unsigned first_trailing_unused_channel = first_used_swizzled_channel(f, dest_use_mask, true) + 1;
+   const unsigned first_trailing_unused_channel =
+      needs_swizzle ? (first_used_swizzled_channel(f, dest_use_mask, true) + 1) : util_last_bit(dest_use_mask);
    const unsigned max_loaded_channels = MIN2(first_trailing_unused_channel, f->nr_channels);
    const unsigned fetch_num_channels =
       first_used_channel >= max_loaded_channels ? 0 : max_loaded_channels - skipped_start;
@@ -297,8 +332,8 @@ lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin, lower_vs_inputs
       nir_def *index = base_index;
 
       /* Add excess constant offset to the index. */
-      unsigned const_off = attrib_offset + count_format_bytes(f, 0, start);
-      if (attrib_stride && const_off > attrib_stride) {
+      unsigned const_off = attrib_offset + high_dvec2 * 16 + count_format_bytes(f, 0, start);
+      if (attrib_stride && const_off >= attrib_stride) {
          index = nir_iadd_imm(b, base_index, const_off / attrib_stride);
          const_off %= attrib_stride;
       }
@@ -321,19 +356,28 @@ lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin, lower_vs_inputs
 
       assert(f->is_array || channels == fetch_num_channels);
 
+      unsigned align_mul = MAX2(1, s->gfx_state->vi.vertex_binding_align[attrib_binding]);
+      unsigned align_offset = const_off % align_mul;
+
+      /* The alignment might be lower than the minimum if it's unknown. */
+      const unsigned min_channel_align = vtx_info->chan_byte_size ? vtx_info->chan_byte_size : vtx_info->element_size;
+      if (nir_combined_align(align_mul, align_offset) < min_channel_align) {
+         align_mul = min_channel_align;
+         align_offset = 0;
+      }
+
       /* Prefer using untyped buffer loads if possible, to avoid potential alignment issues.
        * Typed loads can cause GPU hangs when used with improper alignment.
        */
       if (can_use_untyped_load(f, bit_size)) {
-         loads[num_loads++] = nir_load_buffer_amd(b, channels, bit_size, descriptor, zero, zero, index,
-                                                  .base = const_off, .memory_modes = nir_var_shader_in);
+         loads[num_loads++] = nir_load_buffer_amd(
+            b, channels, bit_size, descriptor, zero, zero, index, .base = const_off, .memory_modes = nir_var_shader_in,
+            .align_mul = align_mul, .align_offset = align_offset, .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
       } else {
-         const unsigned align_mul = MAX2(1, s->pl_key->vs.vertex_binding_align[attrib_binding]);
-         const unsigned align_offset = const_off % align_mul;
-
          loads[num_loads++] = nir_load_typed_buffer_amd(
             b, channels, bit_size, descriptor, zero, zero, index, .base = const_off, .format = fetch_format,
-            .align_mul = align_mul, .align_offset = align_offset, .memory_modes = nir_var_shader_in);
+            .align_mul = align_mul, .align_offset = align_offset, .memory_modes = nir_var_shader_in,
+            .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
       }
    }
 
@@ -402,8 +446,7 @@ lower_vs_input_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       replacement = lower_load_vs_input(b, intrin, s);
    }
 
-   nir_def_rewrite_uses(&intrin->def, replacement);
-   nir_instr_remove(&intrin->instr);
+   nir_def_replace(&intrin->def, replacement);
    nir_instr_free(&intrin->instr);
 
    return true;
@@ -411,17 +454,78 @@ lower_vs_input_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
 
 bool
 radv_nir_lower_vs_inputs(nir_shader *shader, const struct radv_shader_stage *vs_stage,
-                         const struct radv_pipeline_key *pl_key, const struct radeon_info *rad_info)
+                         const struct radv_graphics_state_key *gfx_state, const struct radeon_info *gpu_info)
 {
    assert(shader->info.stage == MESA_SHADER_VERTEX);
 
    lower_vs_inputs_state state = {
       .info = &vs_stage->info,
       .args = &vs_stage->args,
-      .pl_key = pl_key,
-      .rad_info = rad_info,
+      .gfx_state = gfx_state,
+      .gpu_info = gpu_info,
    };
 
-   return nir_shader_intrinsics_pass(shader, lower_vs_input_instr, nir_metadata_dominance | nir_metadata_block_index,
-                                     &state);
+   return nir_shader_intrinsics_pass(shader, lower_vs_input_instr, nir_metadata_control_flow, &state);
+}
+
+static void
+type_size_vec4(const struct glsl_type *type, unsigned *size, unsigned *align)
+{
+   *size = glsl_count_attribute_slots(type, false);
+   *align = 1;
+}
+
+static bool
+opt_vs_input_to_const(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
+{
+   const struct radv_graphics_state_key *gfx_state = state;
+
+   if (intrin->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+   if (!nir_deref_mode_is(deref, nir_var_shader_in) || nir_deref_instr_has_indirect(deref))
+      return false;
+
+   const nir_variable *var = nir_deref_instr_get_variable(deref);
+   const unsigned location =
+      var->data.location + nir_deref_instr_get_const_offset(deref, &type_size_vec4) - VERT_ATTRIB_GENERIC0;
+   const bool is_integer = glsl_base_type_is_integer(glsl_get_base_type(deref->type));
+   const unsigned bit_size = intrin->def.bit_size;
+   const unsigned component = var->data.location_frac >> (bit_size == 64 ? 1 : 0);
+
+   b->cursor = nir_after_instr(&intrin->instr);
+
+   nir_def *res = &intrin->def;
+
+   if (gfx_state->vi.attributes_valid & (1 << location)) {
+      const enum pipe_format attrib_format = gfx_state->vi.vertex_attribute_formats[location];
+      const struct util_format_description *f = util_format_description(attrib_format);
+
+      for (unsigned i = 0; i < intrin->def.num_components; i++) {
+         const unsigned c = i + component;
+         if (f->swizzle[c] >= f->nr_channels) {
+            /* Handle input loads that are larger than their format. */
+            nir_def *channel = oob_input_load_value(b, c, bit_size, !is_integer);
+            res = nir_vector_insert_imm(b, res, channel, i);
+         }
+      }
+   } else {
+      /* Use (0,0,0,0) for unassigned attribute reads. */
+      res = nir_imm_zero(b, intrin->def.num_components, intrin->def.bit_size);
+   }
+
+   if (res != &intrin->def) {
+      nir_def_rewrite_uses_after(&intrin->def, res);
+      return true;
+   } else {
+      return false;
+   }
+}
+
+bool
+radv_nir_optimize_vs_inputs_to_const(nir_shader *shader, const struct radv_graphics_state_key *gfx_state)
+{
+   assert(shader->info.stage == MESA_SHADER_VERTEX);
+   return nir_shader_intrinsics_pass(shader, opt_vs_input_to_const, nir_metadata_control_flow, (void *)gfx_state);
 }

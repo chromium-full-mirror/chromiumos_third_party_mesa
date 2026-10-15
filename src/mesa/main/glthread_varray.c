@@ -30,8 +30,9 @@
 #include "main/glformats.h"
 #include "main/mtypes.h"
 #include "main/hash.h"
-#include "main/dispatch.h"
+#include "dispatch.h"
 #include "main/varray.h"
+#include "main/context.h"
 
 static unsigned
 element_size(union gl_vertex_format_user format)
@@ -102,7 +103,7 @@ lookup_vao(struct gl_context *ctx, GLuint id)
        glthread->LastLookedUpVAO->Name == id) {
       vao = glthread->LastLookedUpVAO;
    } else {
-      vao = _mesa_HashLookupLocked(glthread->VAOs, id);
+      vao = _mesa_HashLookupLocked(&glthread->VAOs, id);
       if (!vao)
          return NULL;
 
@@ -156,7 +157,7 @@ _mesa_glthread_DeleteVertexArrays(struct gl_context *ctx,
          glthread->LastLookedUpVAO = NULL;
 
       /* The ID is immediately freed for re-use */
-      _mesa_HashRemoveLocked(glthread->VAOs, vao->Name);
+      _mesa_HashRemoveLocked(&glthread->VAOs, vao->Name);
       free(vao);
    }
 }
@@ -181,7 +182,7 @@ _mesa_glthread_GenVertexArrays(struct gl_context *ctx,
 
       vao->Name = id;
       _mesa_glthread_reset_vao(vao);
-      _mesa_HashInsertLocked(glthread->VAOs, id, vao, true);
+      _mesa_HashInsertLocked(&glthread->VAOs, id, vao);
    }
 }
 
@@ -746,7 +747,7 @@ unbind_uploaded_vbos(void *_vao, void *_ctx)
    struct gl_context *ctx = _ctx;
    struct gl_vertex_array_object *vao = _vao;
 
-   assert(ctx->API != API_OPENGL_CORE);
+   assert(!_mesa_is_desktop_gl_core(ctx));
 
    for (unsigned i = 0; i < ARRAY_SIZE(vao->BufferBinding); i++) {
       if (vao->BufferBinding[i].BufferObj &&
@@ -767,9 +768,9 @@ unbind_uploaded_vbos(void *_vao, void *_ctx)
 void
 _mesa_glthread_unbind_uploaded_vbos(struct gl_context *ctx)
 {
-   assert(ctx->API != API_OPENGL_CORE);
+   assert(!_mesa_is_desktop_gl_core(ctx));
 
    /* Iterate over all VAOs. */
-   _mesa_HashWalk(ctx->Array.Objects, unbind_uploaded_vbos, ctx);
+   _mesa_HashWalk(&ctx->Array.Objects, unbind_uploaded_vbos, ctx);
    unbind_uploaded_vbos(ctx->Array.DefaultVAO, ctx);
 }

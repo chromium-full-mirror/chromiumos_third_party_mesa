@@ -1,27 +1,7 @@
 /* -*- mesa-c++  -*-
- *
- * Copyright (c) 2019 Collabora LTD
- *
+ * Copyright 2019 Collabora LTD
  * Author: Gert Wollny <gert.wollny@collabora.com>
- *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * on the rights to use, copy, modify, merge, publish, distribute, sub
- * license, and/or sell copies of the Software, and to permit persons to whom
- * the Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice (including the next
- * paragraph) shall be included in all copies or substantial portions of the
- * Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL
- * THE AUTHOR(S) AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM,
- * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
- * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
- * USE OR OTHER DEALINGS IN THE SOFTWARE.
+ * SPDX-License-Identifier: MIT
  */
 
 #include "r600_sfn.h"
@@ -35,6 +15,7 @@
 #include "sfn/sfn_shader.h"
 #include "r600_asm.h"
 #include "r600_pipe.h"
+#include "tgsi/tgsi_dump.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 
@@ -43,13 +24,11 @@
 #include <cstring>
 #include <iostream>
 
-char *
-r600_finalize_nir(pipe_screen *screen, void *shader)
+void
+r600_finalize_nir(pipe_screen *screen, struct nir_shader *nir, bool optimize)
 {
    auto rs = container_of(screen, r600_screen, b.b);
-   auto nir = static_cast<nir_shader *>(shader);
    r600_finalize_nir_common(nir, rs->b.gfx_level);
-   return nullptr;
 }
 
 class MallocPoolRelease {
@@ -111,9 +90,19 @@ r600_shader_from_nir(struct r600_context *rctx,
       r600::Shader::translate_from_nir(sh, &sel->so, gs_shader, *key,
                                        rctx->isa->hw_class, rscreen->b.family);
 
-   assert(shader);
-   if (!shader)
+   if (!shader) {
+      R600_ERR("translation from NIR failed !\n");
+      fprintf(stderr, "--Failed shader--------------------------------------------------\n");
+      if (sel->ir_type == PIPE_SHADER_IR_TGSI) {
+         fprintf(stderr, "--TGSI--------------------------------------------------------\n");
+         tgsi_dump(sel->tokens, 0);
+      }
+      fprintf(stderr, "--NIR --------------------------------------------------------\n");
+      nir_print_shader(sh, stderr);
+      // Crash in Debug mode
+      assert(0);
       return -2;
+   }
 
    pipeshader->enabled_stream_buffers_mask = shader->enabled_stream_buffers_mask();
    pipeshader->selector->info.file_count[TGSI_FILE_HW_ATOMIC] +=

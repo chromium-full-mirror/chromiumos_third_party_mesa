@@ -1,3 +1,5 @@
+#include "git_sha1.h"
+
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -16,10 +18,10 @@
 #include <errno.h>
 #include <stdlib.h>
 
-#include <nouveau_drm.h>
+#include "drm-uapi/nouveau_drm.h"
 #include <xf86drm.h>
-#include <nvif/class.h>
-#include <nvif/cl0080.h>
+#include "nvif/class.h"
+#include "nvif/cl0080.h"
 
 #include "nouveau_winsys.h"
 #include "nouveau_screen.h"
@@ -81,7 +83,8 @@ nouveau_screen_fence_ref(struct pipe_screen *pscreen,
                          struct pipe_fence_handle *pfence)
 {
    nouveau_fence_ref((pfence ? nouveau_fence(pfence) : NULL),
-                     (ptr ? (struct nouveau_fence **)ptr : NULL));
+                     (ptr ? (struct nouveau_fence **)ptr : NULL),
+                     nouveau_screen(pscreen));
 }
 
 static bool
@@ -173,18 +176,18 @@ nouveau_screen_bo_get_handle(struct pipe_screen *pscreen,
 static void
 nouveau_disk_cache_create(struct nouveau_screen *screen)
 {
-   struct mesa_sha1 ctx;
-   unsigned char sha1[20];
-   char cache_id[20 * 2 + 1];
+   blake3_hasher ctx;
+   unsigned char blake3[BLAKE3_KEY_LEN];
+   char cache_id[BLAKE3_HEX_LEN];
    uint64_t driver_flags = 0;
 
-   _mesa_sha1_init(&ctx);
+   _mesa_blake3_init(&ctx);
    if (!disk_cache_get_function_identifier(nouveau_disk_cache_create,
                                            &ctx))
       return;
 
-   _mesa_sha1_final(&ctx, sha1);
-   mesa_bytes_to_hex(cache_id, sha1, 20);
+   _mesa_blake3_final(&ctx, blake3);
+   mesa_bytes_to_hex(cache_id, blake3, BLAKE3_KEY_LEN);
 
    driver_flags |= NOUVEAU_SHADER_CACHE_FLAGS_IR_NIR;
 
@@ -217,26 +220,29 @@ nouveau_query_memory_info(struct pipe_screen *pscreen,
    info->avail_staging_memory = dev->gart_limit / 1024;
 }
 
-static void
+static bool
 nouveau_pushbuf_cb(struct nouveau_pushbuf *push)
 {
    struct nouveau_pushbuf_priv *p = (struct nouveau_pushbuf_priv *)push->user_priv;
 
-   if (p->context)
-      p->context->kick_notify(p->context);
-   else
+   if (p->context) {
+      if (!p->context->kick_notify(p->context))
+         return false;
+   } else {
       _nouveau_fence_update(p->screen, true);
+   }
 
    NOUVEAU_DRV_STAT(p->screen, pushbuf_count, 1);
+   return true;
 }
 
 int
 nouveau_pushbuf_create(struct nouveau_screen *screen, struct nouveau_context *context,
                        struct nouveau_client *client, struct nouveau_object *chan, int nr,
-                       uint32_t size, bool immediate, struct nouveau_pushbuf **push)
+                       uint32_t size, struct nouveau_pushbuf **push)
 {
    int ret;
-   ret = nouveau_pushbuf_new(client, chan, nr, size, immediate, push);
+   ret = nouveau_pushbuf_new(client, chan, nr, size, push);
    if (ret)
       return ret;
 
@@ -261,18 +267,6 @@ nouveau_pushbuf_destroy(struct nouveau_pushbuf **push)
    nouveau_pushbuf_del(push);
 }
 
-static bool
-nouveau_check_for_uma(int chipset, struct nouveau_object *obj)
-{
-   struct nv_device_info_v0 info = {
-      .version = 0,
-   };
-
-   nouveau_object_mthd(obj, NV_DEVICE_V0_INFO, &info, sizeof(info));
-
-   return (info.platform == NV_DEVICE_INFO_V0_IGP) || (info.platform == NV_DEVICE_INFO_V0_SOC);
-}
-
 static int
 nouveau_screen_get_fd(struct pipe_screen *pscreen)
 {
@@ -281,12 +275,33 @@ nouveau_screen_get_fd(struct pipe_screen *pscreen)
    return screen->drm->fd;
 }
 
+static void
+nouveau_driver_uuid(struct pipe_screen *screen, char *uuid)
+{
+   const char* driver = PACKAGE_VERSION MESA_GIT_SHA1;
+   blake3_hasher blake3_ctx;
+   uint8_t blake3[BLAKE3_KEY_LEN];
+
+   _mesa_blake3_init(&blake3_ctx);
+   _mesa_blake3_update(&blake3_ctx, driver, strlen(driver));
+   _mesa_blake3_final(&blake3_ctx, blake3);
+   memcpy(uuid, blake3, PIPE_UUID_SIZE);
+}
+
+static void
+nouveau_device_uuid(struct pipe_screen *pscreen, char *uuid)
+{
+   const struct nouveau_screen *screen = nouveau_screen(pscreen);
+   nv_device_uuid(&screen->device->info, (void *)uuid, PIPE_UUID_SIZE, false);
+}
+
 int
 nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
 {
    struct pipe_screen *pscreen = &screen->base;
    struct nv04_fifo nv04_data = { .vram = 0xbeef0201, .gart = 0xbeef0202 };
    struct nvc0_fifo nvc0_data = { };
+   struct nve0_fifo nve0_data = { .engine = NOUVEAU_FIFO_ENGINE_GR };
    uint64_t time;
    int size, ret;
    void *data;
@@ -294,11 +309,10 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
 
    glsl_type_singleton_init_or_ref();
 
-   char *nv_dbg = getenv("NOUVEAU_MESA_DEBUG");
+   const char *nv_dbg = os_get_option("NOUVEAU_MESA_DEBUG");
    if (nv_dbg)
       nouveau_mesa_debug = atoi(nv_dbg);
 
-   screen->force_enable_cl = debug_get_bool_option("NOUVEAU_ENABLE_CL", false);
    screen->disable_fences = debug_get_bool_option("NOUVEAU_DISABLE_FENCES", false);
 
    /* These must be set before any failure is possible, as the cleanup
@@ -306,19 +320,17 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
     */
    screen->drm = nouveau_drm(&dev->object);
    screen->device = dev;
-
-   /*
-    * this is initialized to 1 in nouveau_drm_screen_create after screen
-    * is fully constructed and added to the global screen list.
-    */
-   screen->refcount = -1;
+   screen->initialized = false;
 
    if (dev->chipset < 0xc0) {
       data = &nv04_data;
       size = sizeof(nv04_data);
-   } else {
+   } else if (dev->chipset < 0xe0) {
       data = &nvc0_data;
       size = sizeof(nvc0_data);
+   } else {
+      data = &nve0_data;
+      size = sizeof(nve0_data);
    }
 
    bool enable_svm = debug_get_bool_option("NOUVEAU_SVM", false);
@@ -393,8 +405,7 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
    if (ret)
       goto err;
    ret = nouveau_pushbuf_create(screen, NULL, screen->client, screen->channel,
-                                4, 512 * 1024, 1,
-                                &screen->pushbuf);
+                                4, 512 * 1024, &screen->pushbuf);
    if (ret)
       goto err;
 
@@ -418,6 +429,8 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
    pscreen->fence_finish = nouveau_screen_fence_finish;
 
    pscreen->query_memory_info = nouveau_query_memory_info;
+   pscreen->get_driver_uuid = nouveau_driver_uuid;
+   pscreen->get_device_uuid = nouveau_device_uuid;
 
    nouveau_disk_cache_create(screen);
 
@@ -429,13 +442,12 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
       PIPE_BIND_CURSOR |
       PIPE_BIND_SAMPLER_VIEW |
       PIPE_BIND_SHADER_BUFFER | PIPE_BIND_SHADER_IMAGE |
-      PIPE_BIND_COMPUTE_RESOURCE |
       PIPE_BIND_GLOBAL;
    screen->sysmem_bindings =
       PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_STREAM_OUTPUT |
       PIPE_BIND_COMMAND_ARGS_BUFFER;
 
-   screen->is_uma = nouveau_check_for_uma(dev->chipset, &dev->object);
+   screen->is_uma = dev->info.type != NV_DEVICE_TYPE_DIS;
 
    memset(&mm_config, 0, sizeof(mm_config));
    nouveau_fence_list_init(&screen->fence);
@@ -503,8 +515,7 @@ nouveau_context_init(struct nouveau_context *context, struct nouveau_screen *scr
       return ret;
 
    ret = nouveau_pushbuf_create(screen, context, context->client, screen->channel,
-                                4, 512 * 1024, 1,
-                                &context->pushbuf);
+                                4, 512 * 1024, &context->pushbuf);
    if (ret)
       return ret;
 

@@ -2,38 +2,21 @@
  * Copyright © 2018 Valve Corporation
  * Copyright © 2018 Google
  *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
- * and/or sell copies of the Software, and to permit persons to whom the
- * Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice (including the next
- * paragraph) shall be included in all copies or substantial portions of the
- * Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
- * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
- * IN THE SOFTWARE.
- *
+ * SPDX-License-Identifier: MIT
  */
 
 #include "aco_builder.h"
 #include "aco_ir.h"
 #include "aco_util.h"
 
+#include "common/ac_descriptors.h"
 #include "common/sid.h"
 
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
-#include <stack>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -50,9 +33,16 @@ template <> struct hash<aco::Temp> {
 } // namespace std
 
 /*
- * Implements the spilling algorithm on SSA-form from
+ * Implements the spilling algorithm on SSA-form based on
  * "Register Spilling and Live-Range Splitting for SSA-Form Programs"
  * by Matthias Braun and Sebastian Hack.
+ *
+ * Key difference between this algorithm and the min-algorithm from the paper
+ * is the use of average use distances rather than next-use distances per
+ * instruction.
+ * As we decrement the number of remaining uses, the average use distances
+ * give an approximation of the next-use distances while being computationally
+ * and memory-wise less expensive.
  */
 
 namespace aco {
@@ -63,23 +53,31 @@ struct remat_info {
    Instruction* instr;
 };
 
+struct loop_info {
+   uint32_t index;
+   aco::unordered_map<Temp, uint32_t> spills;
+   IDSet live_in;
+};
+
+struct use_info {
+   uint32_t num_uses = 0;
+   uint32_t last_use = 0;
+   float score() { return static_cast<float>(last_use) / static_cast<float>(num_uses); }
+};
+
 struct spill_ctx {
    RegisterDemand target_pressure;
    Program* program;
    aco::monotonic_buffer_resource memory;
 
-   std::vector<std::vector<RegisterDemand>> register_demand;
    std::vector<aco::map<Temp, Temp>> renames;
    std::vector<aco::unordered_map<Temp, uint32_t>> spills_entry;
    std::vector<aco::unordered_map<Temp, uint32_t>> spills_exit;
 
    std::vector<bool> processed;
-   std::stack<Block*, std::vector<Block*>> loop_header;
+   std::vector<loop_info> loop;
 
-   using next_use_distance_startend_type = aco::unordered_map<Temp, std::pair<uint32_t, uint32_t>>;
-   std::vector<next_use_distance_startend_type> next_use_distances_start;
-   std::vector<next_use_distance_startend_type> next_use_distances_end;
-   std::vector<std::vector<std::pair<Temp, uint32_t>>> local_next_use_distance; /* Working buffer */
+   std::vector<use_info> ssa_infos;
    std::vector<std::pair<RegClass, std::unordered_set<uint32_t>>> interferences;
    std::vector<std::vector<uint32_t>> affinities;
    std::vector<bool> is_reloaded;
@@ -90,18 +88,24 @@ struct spill_ctx {
    unsigned sgpr_spill_slots;
    unsigned vgpr_spill_slots;
    Temp scratch_rsrc;
+   unsigned scratch_rsrc_block = -1u;
 
-   spill_ctx(const RegisterDemand target_pressure_, Program* program_,
-             std::vector<std::vector<RegisterDemand>> register_demand_)
+   unsigned extra_vgprs;
+
+   unsigned resume_idx;
+
+   unsigned max_lds_spill_slots;
+   Temp lds_m0_zero;
+
+   spill_ctx(const RegisterDemand target_pressure_, Program* program_, unsigned extra_vgprs_,
+             unsigned max_lds_spill_slots_)
        : target_pressure(target_pressure_), program(program_), memory(),
-         register_demand(std::move(register_demand_)),
          renames(program->blocks.size(), aco::map<Temp, Temp>(memory)),
          spills_entry(program->blocks.size(), aco::unordered_map<Temp, uint32_t>(memory)),
          spills_exit(program->blocks.size(), aco::unordered_map<Temp, uint32_t>(memory)),
-         processed(program->blocks.size(), false),
-         next_use_distances_start(program->blocks.size(), next_use_distance_startend_type(memory)),
-         next_use_distances_end(program->blocks.size(), next_use_distance_startend_type(memory)),
-         remat(memory), wave_size(program->wave_size), sgpr_spill_slots(0), vgpr_spill_slots(0)
+         processed(program->blocks.size(), false), ssa_infos(program->peekAllocationId()),
+         remat(memory), wave_size(program->wave_size), sgpr_spill_slots(0), vgpr_spill_slots(0),
+         extra_vgprs(extra_vgprs_), resume_idx(0), max_lds_spill_slots(max_lds_spill_slots_)
    {}
 
    void add_affinity(uint32_t first, uint32_t second)
@@ -134,6 +138,20 @@ struct spill_ctx {
       }
    }
 
+   uint32_t add_to_spills(Temp to_spill, aco::unordered_map<Temp, uint32_t>& spills)
+   {
+      const uint32_t spill_id = allocate_spill_id(to_spill.regClass());
+      for (auto pair : spills)
+         add_interference(spill_id, pair.second);
+      if (!loop.empty()) {
+         for (auto pair : loop.back().spills)
+            add_interference(spill_id, pair.second);
+      }
+
+      spills[to_spill] = spill_id;
+      return spill_id;
+   }
+
    void add_interference(uint32_t first, uint32_t second)
    {
       if (interferences[first].first.type() != interferences[second].first.type())
@@ -154,139 +172,39 @@ struct spill_ctx {
    uint32_t next_spill_id = 0;
 };
 
-int32_t
-get_dominator(int idx_a, int idx_b, Program* program, bool is_linear)
-{
-
-   if (idx_a == -1)
-      return idx_b;
-   if (idx_b == -1)
-      return idx_a;
-   if (is_linear) {
-      while (idx_a != idx_b) {
-         if (idx_a > idx_b)
-            idx_a = program->blocks[idx_a].linear_idom;
-         else
-            idx_b = program->blocks[idx_b].linear_idom;
-      }
-   } else {
-      while (idx_a != idx_b) {
-         if (idx_a > idx_b)
-            idx_a = program->blocks[idx_a].logical_idom;
-         else
-            idx_b = program->blocks[idx_b].logical_idom;
-      }
-   }
-   assert(idx_a != -1);
-   return idx_a;
-}
-
+/**
+ * Gathers information about the number of uses and point of last use
+ * per SSA value.
+ *
+ * Phi definitions are added to live-ins.
+ */
 void
-next_uses_per_block(spill_ctx& ctx, unsigned block_idx, uint32_t& worklist)
+gather_ssa_use_info(spill_ctx& ctx)
 {
-   Block* block = &ctx.program->blocks[block_idx];
-   ctx.next_use_distances_start[block_idx] = ctx.next_use_distances_end[block_idx];
-   auto& next_use_distances_start = ctx.next_use_distances_start[block_idx];
-
-   /* to compute the next use distance at the beginning of the block, we have to add the block's
-    * size */
-   for (std::unordered_map<Temp, std::pair<uint32_t, uint32_t>>::iterator it =
-           next_use_distances_start.begin();
-        it != next_use_distances_start.end(); ++it)
-      it->second.second = it->second.second + block->instructions.size();
-
-   int idx = block->instructions.size() - 1;
-   while (idx >= 0) {
-      aco_ptr<Instruction>& instr = block->instructions[idx];
-
-      if (instr->opcode == aco_opcode::p_linear_phi || instr->opcode == aco_opcode::p_phi)
-         break;
-
-      for (const Definition& def : instr->definitions) {
-         if (def.isTemp())
-            next_use_distances_start.erase(def.getTemp());
-      }
-
-      for (const Operand& op : instr->operands) {
-         /* omit exec mask */
-         if (op.isFixed() && op.physReg() == exec)
-            continue;
-         if (op.regClass().type() == RegType::vgpr && op.regClass().is_linear())
-            continue;
-         if (op.isTemp())
-            next_use_distances_start[op.getTemp()] = {block_idx, idx};
-      }
-      idx--;
-   }
-
-   assert(block_idx != 0 || next_use_distances_start.empty());
-   std::unordered_set<Temp> phi_defs;
-   while (idx >= 0) {
-      aco_ptr<Instruction>& instr = block->instructions[idx];
-      assert(instr->opcode == aco_opcode::p_linear_phi || instr->opcode == aco_opcode::p_phi);
-
-      std::pair<uint32_t, uint32_t> distance{block_idx, 0};
-
-      auto it = instr->definitions[0].isTemp()
-                   ? next_use_distances_start.find(instr->definitions[0].getTemp())
-                   : next_use_distances_start.end();
-      if (it != next_use_distances_start.end() &&
-          phi_defs.insert(instr->definitions[0].getTemp()).second) {
-         distance = it->second;
-      }
-
-      for (unsigned i = 0; i < instr->operands.size(); i++) {
-         unsigned pred_idx =
-            instr->opcode == aco_opcode::p_phi ? block->logical_preds[i] : block->linear_preds[i];
-         if (instr->operands[i].isTemp()) {
-            auto insert_result = ctx.next_use_distances_end[pred_idx].insert(
-               std::make_pair(instr->operands[i].getTemp(), distance));
-            const bool inserted = insert_result.second;
-            std::pair<uint32_t, uint32_t>& entry_distance = insert_result.first->second;
-            if (inserted || entry_distance != distance)
-               worklist = std::max(worklist, pred_idx + 1);
-            entry_distance = distance;
+   unsigned instruction_idx = 0;
+   for (Block& block : ctx.program->blocks) {
+      for (int i = block.instructions.size() - 1; i >= 0; i--) {
+         aco_ptr<Instruction>& instr = block.instructions[i];
+         for (const Operand& op : instr->operands) {
+            if (op.isTemp()) {
+               use_info& info = ctx.ssa_infos[op.tempId()];
+               info.num_uses++;
+               info.last_use = std::max(info.last_use, instruction_idx + i);
+            }
          }
       }
-      idx--;
-   }
 
-   /* all remaining live vars must be live-out at the predecessors */
-   for (std::pair<const Temp, std::pair<uint32_t, uint32_t>>& pair : next_use_distances_start) {
-      Temp temp = pair.first;
-      if (phi_defs.count(temp)) {
-         continue;
+      /* All live-in variables at loop headers get an additional artificial use.
+       * As we decrement the number of uses while processing the blocks, this
+       * ensures that the number of uses won't becomes zero before the loop
+       * (and the variables' live-ranges) end.
+       */
+      if (block.kind & block_kind_loop_header) {
+         for (unsigned t : ctx.program->live.live_in[block.index])
+            ctx.ssa_infos[t].num_uses++;
       }
-      uint32_t distance = pair.second.second;
-      uint32_t dom = pair.second.first;
-      std::vector<unsigned>& preds = temp.is_linear() ? block->linear_preds : block->logical_preds;
-      for (unsigned pred_idx : preds) {
-         if (ctx.program->blocks[pred_idx].loop_nest_depth > block->loop_nest_depth)
-            distance += 0xFFFF;
-         auto insert_result = ctx.next_use_distances_end[pred_idx].insert(
-            std::make_pair(temp, std::pair<uint32_t, uint32_t>{}));
-         const bool inserted = insert_result.second;
-         std::pair<uint32_t, uint32_t>& entry_distance = insert_result.first->second;
 
-         if (!inserted) {
-            dom = get_dominator(dom, entry_distance.first, ctx.program, temp.is_linear());
-            distance = std::min(entry_distance.second, distance);
-         }
-         if (entry_distance != std::pair<uint32_t, uint32_t>{dom, distance}) {
-            worklist = std::max(worklist, pred_idx + 1);
-            entry_distance = {dom, distance};
-         }
-      }
-   }
-}
-
-void
-compute_global_next_uses(spill_ctx& ctx)
-{
-   uint32_t worklist = ctx.program->blocks.size();
-   while (worklist) {
-      unsigned block_idx = --worklist;
-      next_uses_per_block(ctx, block_idx, worklist);
+      instruction_idx += block.instructions.size();
    }
 }
 
@@ -332,20 +250,11 @@ do_reload(spill_ctx& ctx, Temp tmp, Temp new_name, uint32_t spill_id)
       assert(instr->definitions.size() == 1 && "unsupported");
 
       aco_ptr<Instruction> res;
-      if (instr->isVOP1()) {
-         res.reset(create_instruction<VALU_instruction>(
-            instr->opcode, instr->format, instr->operands.size(), instr->definitions.size()));
-      } else if (instr->isSOP1()) {
-         res.reset(create_instruction<SOP1_instruction>(
-            instr->opcode, instr->format, instr->operands.size(), instr->definitions.size()));
-      } else if (instr->isPseudo()) {
-         res.reset(create_instruction<Pseudo_instruction>(
-            instr->opcode, instr->format, instr->operands.size(), instr->definitions.size()));
-      } else if (instr->isSOPK()) {
-         res.reset(create_instruction<SOPK_instruction>(
-            instr->opcode, instr->format, instr->operands.size(), instr->definitions.size()));
-         res->sopk().imm = instr->sopk().imm;
-      }
+      res.reset(create_instruction(instr->opcode, instr->format, instr->operands.size(),
+                                   instr->definitions.size()));
+      if (instr->isSOPK())
+         res->salu().imm = instr->salu().imm;
+
       for (unsigned i = 0; i < instr->operands.size(); i++) {
          res->operands[i] = instr->operands[i];
          if (instr->operands[i].isTemp()) {
@@ -357,8 +266,7 @@ do_reload(spill_ctx& ctx, Temp tmp, Temp new_name, uint32_t spill_id)
       res->definitions[0] = Definition(new_name);
       return res;
    } else {
-      aco_ptr<Pseudo_instruction> reload{
-         create_instruction<Pseudo_instruction>(aco_opcode::p_reload, Format::PSEUDO, 1, 1)};
+      aco_ptr<Instruction> reload{create_instruction(aco_opcode::p_reload, Format::PSEUDO, 1, 1)};
       reload->operands[0] = Operand::c32(spill_id);
       reload->definitions[0] = Definition(new_name);
       ctx.is_reloaded[spill_id] = true;
@@ -388,103 +296,17 @@ get_rematerialize_info(spill_ctx& ctx)
    }
 }
 
-void
-update_local_next_uses(spill_ctx& ctx, Block* block,
-                       std::vector<std::vector<std::pair<Temp, uint32_t>>>& local_next_uses)
+bool
+is_spillable(spill_ctx& ctx, Temp var)
 {
-   if (local_next_uses.size() < block->instructions.size()) {
-      /* Allocate more next-use-maps. Note that by never reducing the vector size, we enable
-       * future calls to this function to re-use already allocated map memory. */
-      local_next_uses.resize(block->instructions.size());
-   }
-
-   local_next_uses[block->instructions.size() - 1].clear();
-   for (std::pair<const Temp, std::pair<uint32_t, uint32_t>>& pair :
-        ctx.next_use_distances_end[block->index]) {
-      local_next_uses[block->instructions.size() - 1].push_back(std::make_pair<Temp, uint32_t>(
-         (Temp)pair.first, pair.second.second + block->instructions.size()));
-   }
-
-   for (int idx = block->instructions.size() - 1; idx >= 0; idx--) {
-      aco_ptr<Instruction>& instr = block->instructions[idx];
-      if (!instr)
-         break;
-      if (instr->opcode == aco_opcode::p_phi || instr->opcode == aco_opcode::p_linear_phi)
-         break;
-
-      if (idx != (int)block->instructions.size() - 1) {
-         local_next_uses[idx] = local_next_uses[idx + 1];
-      }
-
-      for (const Operand& op : instr->operands) {
-         if (op.isFixed() && op.physReg() == exec)
-            continue;
-         if (op.regClass().type() == RegType::vgpr && op.regClass().is_linear())
-            continue;
-         if (op.isTemp()) {
-            auto it = std::find_if(local_next_uses[idx].begin(), local_next_uses[idx].end(),
-                                   [op](auto& pair) { return pair.first == op.getTemp(); });
-            if (it == local_next_uses[idx].end()) {
-               local_next_uses[idx].push_back(std::make_pair<Temp, uint32_t>(op.getTemp(), idx));
-            } else {
-               it->second = idx;
-            }
-         }
-      }
-      for (const Definition& def : instr->definitions) {
-         if (def.isTemp()) {
-            auto it = std::find_if(local_next_uses[idx].begin(), local_next_uses[idx].end(),
-                                   [def](auto& pair) { return pair.first == def.getTemp(); });
-            if (it != local_next_uses[idx].end()) {
-               local_next_uses[idx].erase(it);
-            }
-         }
-      }
-   }
-}
-
-RegisterDemand
-get_demand_before(spill_ctx& ctx, unsigned block_idx, unsigned idx)
-{
-   if (idx == 0) {
-      RegisterDemand demand = ctx.register_demand[block_idx][idx];
-      aco_ptr<Instruction>& instr = ctx.program->blocks[block_idx].instructions[idx];
-      aco_ptr<Instruction> instr_before(nullptr);
-      return get_demand_before(demand, instr, instr_before);
-   } else {
-      return ctx.register_demand[block_idx][idx - 1];
-   }
-}
-
-RegisterDemand
-get_live_in_demand(spill_ctx& ctx, unsigned block_idx)
-{
-   unsigned idx = 0;
-   RegisterDemand reg_pressure = RegisterDemand();
-   Block& block = ctx.program->blocks[block_idx];
-   for (aco_ptr<Instruction>& phi : block.instructions) {
-      if (!is_phi(phi))
-         break;
-      idx++;
-
-      /* Killed phi definitions increase pressure in the predecessor but not
-       * the block they're in. Since the loops below are both to control
-       * pressure of the start of this block and the ends of it's
-       * predecessors, we need to count killed unspilled phi definitions here. */
-      if (phi->definitions[0].isTemp() && phi->definitions[0].isKill() &&
-          !ctx.spills_entry[block_idx].count(phi->definitions[0].getTemp()))
-         reg_pressure += phi->definitions[0].getTemp();
-   }
-
-   reg_pressure += get_demand_before(ctx, block_idx, idx);
-
-   /* Consider register pressure from linear predecessors. This can affect
-    * reg_pressure if the branch instructions define sgprs. */
-   for (unsigned pred : block.linear_preds)
-      reg_pressure.sgpr =
-         std::max<int16_t>(reg_pressure.sgpr, ctx.register_demand[pred].back().sgpr);
-
-   return reg_pressure;
+   if (var.regClass().is_linear_vgpr())
+      return false;
+   auto is_current_var = [var](const Temp& test) { return var == test; };
+   return var != ctx.program->stack_ptr &&
+          std::none_of(ctx.program->scratch_offsets.begin(), ctx.program->scratch_offsets.end(),
+                       is_current_var) &&
+          std::none_of(ctx.program->private_segment_buffers.begin(),
+                       ctx.program->private_segment_buffers.end(), is_current_var);
 }
 
 RegisterDemand
@@ -496,84 +318,95 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
    if (block->linear_preds.empty())
       return {0, 0};
 
-   /* next use distances at the beginning of the current block */
-   const auto& next_use_distances = ctx.next_use_distances_start[block_idx];
+   /* live-in variables at the beginning of the current block */
+   const IDSet& live_in = ctx.program->live.live_in[block_idx];
 
    /* loop header block */
-   if (block->loop_nest_depth > ctx.program->blocks[block_idx - 1].loop_nest_depth) {
+   if (block->kind & block_kind_loop_header) {
       assert(block->linear_preds[0] == block_idx - 1);
       assert(block->logical_preds[0] == block_idx - 1);
 
-      /* create new loop_info */
-      ctx.loop_header.emplace(block);
-
       /* check how many live-through variables should be spilled */
-      RegisterDemand reg_pressure = get_live_in_demand(ctx, block_idx);
+      RegisterDemand reg_pressure = block->live_in_demand;
       RegisterDemand loop_demand = reg_pressure;
+      RegisterDemand loop_call_spills = RegisterDemand();
       unsigned i = block_idx;
       while (ctx.program->blocks[i].loop_nest_depth >= block->loop_nest_depth) {
-         assert(ctx.program->blocks.size() > i);
-         loop_demand.update(ctx.program->blocks[i++].register_demand);
+         loop_demand.update(ctx.program->blocks[i].register_demand);
+         loop_call_spills.update(ctx.program->blocks[i].call_spills);
+         ++i;
       }
-      unsigned loop_end = i;
 
       for (auto spilled : ctx.spills_exit[block_idx - 1]) {
-         auto it = next_use_distances.find(spilled.first);
-
          /* variable is not live at loop entry: probably a phi operand */
-         if (it == next_use_distances.end())
+         if (!live_in.count(spilled.first.id()))
             continue;
 
-         /* keep constants and live-through variables spilled */
-         if (it->second.first >= loop_end || ctx.remat.count(spilled.first)) {
-            ctx.spills_entry[block_idx][spilled.first] = spilled.second;
-            spilled_registers += spilled.first;
-            loop_demand -= spilled.first;
+         /* keep live-through variables spilled */
+         ctx.spills_entry[block_idx][spilled.first] = spilled.second;
+         spilled_registers += spilled.first;
+         loop_demand -= spilled.first;
+      }
+      if (!ctx.loop.empty()) {
+         /* If this is a nested loop, keep variables from the outer loop spilled. */
+         for (auto spilled : ctx.loop.back().spills) {
+            /* If the inner loop comes after the last continue statement of the outer loop,
+             * the loop-carried variables might not be live-in for the inner loop.
+             */
+            if (live_in.count(spilled.first.id()) &&
+                ctx.spills_entry[block_idx].insert(spilled).second) {
+               spilled_registers += spilled.first;
+               loop_demand -= spilled.first;
+            }
          }
       }
 
-      /* select live-through variables and constants */
+      /* select more live-through variables and constants */
       RegType type = RegType::vgpr;
-      while (loop_demand.exceeds(ctx.target_pressure)) {
+      while (loop_demand.exceeds(ctx.target_pressure) ||
+             loop_call_spills.exceeds(spilled_registers)) {
          /* if VGPR demand is low enough, select SGPRs */
-         if (type == RegType::vgpr && loop_demand.vgpr <= ctx.target_pressure.vgpr)
+         if (type == RegType::vgpr && loop_demand.vgpr <= ctx.target_pressure.vgpr &&
+             loop_call_spills.vgpr <= spilled_registers.vgpr)
             type = RegType::sgpr;
          /* if SGPR demand is low enough, break */
-         if (type == RegType::sgpr && loop_demand.sgpr <= ctx.target_pressure.sgpr)
+         if (type == RegType::sgpr && loop_demand.sgpr <= ctx.target_pressure.sgpr &&
+             loop_call_spills.sgpr <= spilled_registers.sgpr)
             break;
 
-         unsigned distance = 0;
+         float score = 0.0;
+         unsigned remat = 0;
          Temp to_spill;
-         for (const std::pair<const Temp, std::pair<uint32_t, uint32_t>>& pair :
-              next_use_distances) {
-            if (pair.first.type() == type &&
-                (pair.second.first >= loop_end ||
-                 (ctx.remat.count(pair.first) && type == RegType::sgpr)) &&
-                pair.second.second > distance && !ctx.spills_entry[block_idx].count(pair.first)) {
-               to_spill = pair.first;
-               distance = pair.second.second;
+         for (unsigned t : live_in) {
+            Temp var = Temp(t, ctx.program->temp_rc[t]);
+            if (var.type() != type || ctx.spills_entry[block_idx].count(var) ||
+                !is_spillable(ctx, var))
+               continue;
+
+            unsigned can_remat = ctx.remat.count(var);
+            if (can_remat > remat || (can_remat == remat && ctx.ssa_infos[t].score() > score)) {
+               to_spill = var;
+               score = ctx.ssa_infos[t].score();
+               remat = can_remat;
             }
          }
 
          /* select SGPRs or break */
-         if (distance == 0) {
+         if (score == 0.0) {
             if (type == RegType::sgpr)
                break;
             type = RegType::sgpr;
             continue;
          }
 
-         uint32_t spill_id;
-         if (!ctx.spills_exit[block_idx - 1].count(to_spill)) {
-            spill_id = ctx.allocate_spill_id(to_spill.regClass());
-         } else {
-            spill_id = ctx.spills_exit[block_idx - 1][to_spill];
-         }
-
-         ctx.spills_entry[block_idx][to_spill] = spill_id;
+         ctx.add_to_spills(to_spill, ctx.spills_entry[block_idx]);
          spilled_registers += to_spill;
          loop_demand -= to_spill;
       }
+
+      /* create new loop_info */
+      loop_info info = {block_idx, ctx.spills_entry[block_idx], live_in};
+      ctx.loop.emplace_back(std::move(info));
 
       /* shortcut */
       if (!loop_demand.exceeds(ctx.target_pressure))
@@ -583,20 +416,23 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
       reg_pressure -= spilled_registers;
 
       while (reg_pressure.exceeds(ctx.target_pressure)) {
-         unsigned distance = 0;
-         Temp to_spill;
+         float score = 0;
+         Temp to_spill = Temp();
          type = reg_pressure.vgpr > ctx.target_pressure.vgpr ? RegType::vgpr : RegType::sgpr;
-
-         for (const std::pair<const Temp, std::pair<uint32_t, uint32_t>>& pair :
-              next_use_distances) {
-            if (pair.first.type() == type && pair.second.second > distance &&
-                !ctx.spills_entry[block_idx].count(pair.first)) {
-               to_spill = pair.first;
-               distance = pair.second.second;
+         for (aco_ptr<Instruction>& phi : block->instructions) {
+            if (!is_phi(phi))
+               break;
+            if (!phi->definitions[0].isTemp() || phi->definitions[0].isKill())
+               continue;
+            Temp var = phi->definitions[0].getTemp();
+            if (var.type() == type && !ctx.spills_entry[block_idx].count(var) &&
+                ctx.ssa_infos[var.id()].score() > score && is_spillable(ctx, var)) {
+               to_spill = var;
+               score = ctx.ssa_infos[var.id()].score();
             }
          }
-         assert(distance != 0);
-         ctx.spills_entry[block_idx][to_spill] = ctx.allocate_spill_id(to_spill.regClass());
+         assert(to_spill != Temp());
+         ctx.add_to_spills(to_spill, ctx.spills_entry[block_idx]);
          spilled_registers += to_spill;
          reg_pressure -= to_spill;
       }
@@ -606,53 +442,29 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
 
    /* branch block */
    if (block->linear_preds.size() == 1 && !(block->kind & block_kind_loop_exit)) {
-      /* keep variables spilled if they are alive and not used in the current block */
+      /* keep variables spilled */
       unsigned pred_idx = block->linear_preds[0];
       for (std::pair<Temp, uint32_t> pair : ctx.spills_exit[pred_idx]) {
-         if (pair.first.type() != RegType::sgpr) {
+         if (pair.first.type() != RegType::sgpr)
             continue;
-         }
-         auto next_use_distance_it = next_use_distances.find(pair.first);
-         if (next_use_distance_it != next_use_distances.end() &&
-             next_use_distance_it->second.first != block_idx) {
-            ctx.spills_entry[block_idx].insert(pair);
-            spilled_registers.sgpr += pair.first.size();
-         }
-      }
-      if (block->logical_preds.size() == 1) {
-         pred_idx = block->logical_preds[0];
-         for (std::pair<Temp, uint32_t> pair : ctx.spills_exit[pred_idx]) {
-            if (pair.first.type() != RegType::vgpr) {
-               continue;
-            }
-            auto next_use_distance_it = next_use_distances.find(pair.first);
-            if (next_use_distance_it != next_use_distances.end() &&
-                next_use_distance_it->second.first != block_idx) {
-               ctx.spills_entry[block_idx].insert(pair);
-               spilled_registers.vgpr += pair.first.size();
-            }
+
+         if (live_in.count(pair.first.id())) {
+            spilled_registers += pair.first;
+            ctx.spills_entry[block_idx].emplace(pair);
          }
       }
 
-      /* if register demand is still too high, we just keep all spilled live vars
-       * and process the block */
-      if (block->register_demand.sgpr - spilled_registers.sgpr > ctx.target_pressure.sgpr) {
-         pred_idx = block->linear_preds[0];
-         for (std::pair<Temp, uint32_t> pair : ctx.spills_exit[pred_idx]) {
-            if (pair.first.type() == RegType::sgpr && next_use_distances.count(pair.first) &&
-                ctx.spills_entry[block_idx].insert(pair).second) {
-               spilled_registers.sgpr += pair.first.size();
-            }
-         }
-      }
-      if (block->register_demand.vgpr - spilled_registers.vgpr > ctx.target_pressure.vgpr &&
-          block->logical_preds.size() == 1) {
-         pred_idx = block->logical_preds[0];
-         for (std::pair<Temp, uint32_t> pair : ctx.spills_exit[pred_idx]) {
-            if (pair.first.type() == RegType::vgpr && next_use_distances.count(pair.first) &&
-                ctx.spills_entry[block_idx].insert(pair).second) {
-               spilled_registers.vgpr += pair.first.size();
-            }
+      if (block->logical_preds.empty())
+         return spilled_registers;
+
+      pred_idx = block->logical_preds[0];
+      for (std::pair<Temp, uint32_t> pair : ctx.spills_exit[pred_idx]) {
+         if (pair.first.type() != RegType::vgpr)
+            continue;
+
+         if (live_in.count(pair.first.id())) {
+            spilled_registers += pair.first;
+            ctx.spills_entry[block_idx].emplace(pair);
          }
       }
 
@@ -663,41 +475,41 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
    std::map<Temp, bool> partial_spills;
 
    /* keep variables spilled on all incoming paths */
-   for (const std::pair<const Temp, std::pair<uint32_t, uint32_t>>& pair : next_use_distances) {
-      std::vector<unsigned>& preds =
-         pair.first.is_linear() ? block->linear_preds : block->logical_preds;
+   for (unsigned t : live_in) {
+      const RegClass rc = ctx.program->temp_rc[t];
+      Temp var = Temp(t, rc);
+      Block::edge_vec& preds = rc.is_linear() ? block->linear_preds : block->logical_preds;
+
       /* If it can be rematerialized, keep the variable spilled if all predecessors do not reload
        * it. Otherwise, if any predecessor reloads it, ensure it's reloaded on all other
        * predecessors. The idea is that it's better in practice to rematerialize redundantly than to
        * create lots of phis. */
-      /* TODO: test this idea with more than Dawn of War III shaders (the current pipeline-db
-       * doesn't seem to exercise this path much) */
-      bool remat = ctx.remat.count(pair.first);
-      bool spill = !remat;
+      const bool remat = ctx.remat.count(var);
+      /* If the variable is spilled at the current loop-header, spilling is essentially for free
+       * while reloading is not. Thus, keep them spilled if they are at least partially spilled.
+       */
+      const bool avoid_respill = block->loop_nest_depth && ctx.loop.back().spills.count(var);
+      bool spill = true;
+      bool partial_spill = false;
       uint32_t spill_id = 0;
       for (unsigned pred_idx : preds) {
-         /* variable is not even live at the predecessor: probably from a phi */
-         if (!ctx.next_use_distances_end[pred_idx].count(pair.first)) {
+         if (!ctx.spills_exit[pred_idx].count(var)) {
             spill = false;
-            break;
-         }
-         if (!ctx.spills_exit[pred_idx].count(pair.first)) {
-            partial_spills.emplace(pair.first, false);
-            if (!remat)
-               spill = false;
          } else {
-            partial_spills[pair.first] = true;
+            partial_spill = true;
             /* it might be that on one incoming path, the variable has a different spill_id, but
              * add_couple_code() will take care of that. */
-            spill_id = ctx.spills_exit[pred_idx][pair.first];
-            if (remat)
-               spill = true;
+            spill_id = ctx.spills_exit[pred_idx][var];
          }
       }
+      spill |= (remat && partial_spill);
+      spill |= (avoid_respill && partial_spill);
       if (spill) {
-         ctx.spills_entry[block_idx][pair.first] = spill_id;
-         partial_spills.erase(pair.first);
-         spilled_registers += pair.first;
+         ctx.spills_entry[block_idx][var] = spill_id;
+         partial_spills.erase(var);
+         spilled_registers += var;
+      } else {
+         partial_spills[var] = partial_spill;
       }
    }
 
@@ -705,57 +517,61 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
    for (aco_ptr<Instruction>& phi : block->instructions) {
       if (!is_phi(phi))
          break;
-      if (!phi->definitions[0].isTemp())
+      if (!phi->definitions[0].isTemp() || phi->definitions[0].isKill())
          continue;
 
-      std::vector<unsigned>& preds =
+      Block::edge_vec& preds =
          phi->opcode == aco_opcode::p_phi ? block->logical_preds : block->linear_preds;
+      bool is_all_undef = true;
       bool is_all_spilled = true;
+      bool is_partial_spill = false;
       for (unsigned i = 0; i < phi->operands.size(); i++) {
          if (phi->operands[i].isUndefined())
             continue;
-         is_all_spilled &= phi->operands[i].isTemp() &&
-                           ctx.spills_exit[preds[i]].count(phi->operands[i].getTemp());
+         bool spilled = phi->operands[i].isTemp() &&
+                        ctx.spills_exit[preds[i]].count(phi->operands[i].getTemp());
+         is_all_spilled &= spilled;
+         is_partial_spill |= spilled;
+         is_all_undef = false;
       }
 
-      if (is_all_spilled) {
+      if (is_all_spilled && !is_all_undef) {
          /* The phi is spilled at all predecessors. Keep it spilled. */
-         ctx.spills_entry[block_idx][phi->definitions[0].getTemp()] =
-            ctx.allocate_spill_id(phi->definitions[0].regClass());
+         ctx.add_to_spills(phi->definitions[0].getTemp(), ctx.spills_entry[block_idx]);
          spilled_registers += phi->definitions[0].getTemp();
+         partial_spills.erase(phi->definitions[0].getTemp());
       } else {
          /* Phis might increase the register pressure. */
-         partial_spills[phi->definitions[0].getTemp()] = true;
+         partial_spills[phi->definitions[0].getTemp()] = is_partial_spill;
       }
    }
 
    /* if reg pressure at first instruction is still too high, add partially spilled variables */
-   RegisterDemand reg_pressure = get_live_in_demand(ctx, block_idx);
+   RegisterDemand reg_pressure = block->live_in_demand;
    reg_pressure -= spilled_registers;
 
    while (reg_pressure.exceeds(ctx.target_pressure)) {
       assert(!partial_spills.empty());
       std::map<Temp, bool>::iterator it = partial_spills.begin();
       Temp to_spill = Temp();
-      bool is_spilled_or_phi = false;
-      unsigned distance = 0;
+      bool is_partial_spill = false;
+      float score = 0.0;
       RegType type = reg_pressure.vgpr > ctx.target_pressure.vgpr ? RegType::vgpr : RegType::sgpr;
 
       while (it != partial_spills.end()) {
          assert(!ctx.spills_entry[block_idx].count(it->first));
 
-         if (it->first.type() == type && ((it->second && !is_spilled_or_phi) ||
-                                          (it->second == is_spilled_or_phi &&
-                                           next_use_distances.at(it->first).second > distance))) {
-            distance = next_use_distances.at(it->first).second;
+         if (it->first.type() == type && is_spillable(ctx, it->first) &&
+             ((it->second && !is_partial_spill) ||
+              (it->second == is_partial_spill && ctx.ssa_infos[it->first.id()].score() > score))) {
+            score = ctx.ssa_infos[it->first.id()].score();
             to_spill = it->first;
-            is_spilled_or_phi = it->second;
+            is_partial_spill = it->second;
          }
          ++it;
       }
-      assert(distance != 0);
-
-      ctx.spills_entry[block_idx][to_spill] = ctx.allocate_spill_id(to_spill.regClass());
+      assert(to_spill != Temp());
+      ctx.add_to_spills(to_spill, ctx.spills_entry[block_idx]);
       partial_spills.erase(to_spill);
       spilled_registers += to_spill;
       reg_pressure -= to_spill;
@@ -765,101 +581,29 @@ init_live_in_vars(spill_ctx& ctx, Block* block, unsigned block_idx)
 }
 
 void
-add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
+add_coupling_code(spill_ctx& ctx, Block* block, IDSet& live_in)
 {
-   /* no coupling code necessary */
+   const unsigned block_idx = block->index;
+   /* No coupling code necessary */
    if (block->linear_preds.size() == 0)
       return;
 
-   std::vector<aco_ptr<Instruction>> instructions;
-   /* branch block: TODO take other branch into consideration */
+   /* Branch block: update renames */
    if (block->linear_preds.size() == 1 &&
        !(block->kind & (block_kind_loop_exit | block_kind_loop_header))) {
       assert(ctx.processed[block->linear_preds[0]]);
-      assert(ctx.register_demand[block_idx].size() == block->instructions.size());
-      std::vector<RegisterDemand> reg_demand;
-      unsigned insert_idx = 0;
-      RegisterDemand demand_before = get_demand_before(ctx, block_idx, 0);
 
-      for (std::pair<const Temp, std::pair<uint32_t, uint32_t>>& live :
-           ctx.next_use_distances_start[block_idx]) {
-         const unsigned pred_idx = block->linear_preds[0];
-
-         if (!live.first.is_linear())
-            continue;
-         /* still spilled */
-         if (ctx.spills_entry[block_idx].count(live.first))
-            continue;
-
-         /* in register at end of predecessor */
-         auto spills_exit_it = ctx.spills_exit[pred_idx].find(live.first);
-         if (spills_exit_it == ctx.spills_exit[pred_idx].end()) {
-            std::map<Temp, Temp>::iterator it = ctx.renames[pred_idx].find(live.first);
-            if (it != ctx.renames[pred_idx].end())
-               ctx.renames[block_idx].insert(*it);
-            continue;
+      ctx.renames[block_idx] = ctx.renames[block->linear_preds[0]];
+      if (!block->logical_preds.empty() && block->logical_preds[0] != block->linear_preds[0]) {
+         for (auto it : ctx.renames[block->logical_preds[0]]) {
+            if (it.first.type() == RegType::vgpr)
+               ctx.renames[block_idx].insert_or_assign(it.first, it.second);
          }
-
-         /* variable is spilled at predecessor and live at current block: create reload instruction */
-         Temp new_name = ctx.program->allocateTmp(live.first.regClass());
-         aco_ptr<Instruction> reload = do_reload(ctx, live.first, new_name, spills_exit_it->second);
-         instructions.emplace_back(std::move(reload));
-         reg_demand.push_back(demand_before);
-         ctx.renames[block_idx][live.first] = new_name;
-      }
-
-      if (block->logical_preds.size() == 1) {
-         do {
-            assert(insert_idx < block->instructions.size());
-            instructions.emplace_back(std::move(block->instructions[insert_idx]));
-            reg_demand.push_back(ctx.register_demand[block_idx][insert_idx]);
-            insert_idx++;
-         } while (instructions.back()->opcode != aco_opcode::p_logical_start);
-
-         unsigned pred_idx = block->logical_preds[0];
-         for (std::pair<const Temp, std::pair<uint32_t, uint32_t>>& live :
-              ctx.next_use_distances_start[block_idx]) {
-            if (live.first.is_linear())
-               continue;
-            /* still spilled */
-            if (ctx.spills_entry[block_idx].count(live.first))
-               continue;
-
-            /* in register at end of predecessor */
-            auto spills_exit_it = ctx.spills_exit[pred_idx].find(live.first);
-            if (spills_exit_it == ctx.spills_exit[pred_idx].end()) {
-               std::map<Temp, Temp>::iterator it = ctx.renames[pred_idx].find(live.first);
-               if (it != ctx.renames[pred_idx].end())
-                  ctx.renames[block_idx].insert(*it);
-               continue;
-            }
-
-            /* variable is spilled at predecessor and live at current block:
-             * create reload instruction */
-            Temp new_name = ctx.program->allocateTmp(live.first.regClass());
-            aco_ptr<Instruction> reload =
-               do_reload(ctx, live.first, new_name, spills_exit_it->second);
-            instructions.emplace_back(std::move(reload));
-            reg_demand.emplace_back(reg_demand.back());
-            ctx.renames[block_idx][live.first] = new_name;
-         }
-      }
-
-      /* combine new reload instructions with original block */
-      if (!instructions.empty()) {
-         reg_demand.insert(reg_demand.end(),
-                           std::next(ctx.register_demand[block->index].begin(), insert_idx),
-                           ctx.register_demand[block->index].end());
-         ctx.register_demand[block_idx] = std::move(reg_demand);
-         instructions.insert(instructions.end(),
-                             std::move_iterator<std::vector<aco_ptr<Instruction>>::iterator>(
-                                std::next(block->instructions.begin(), insert_idx)),
-                             std::move_iterator<std::vector<aco_ptr<Instruction>>::iterator>(
-                                block->instructions.end()));
-         block->instructions = std::move(instructions);
       }
       return;
    }
+
+   std::vector<aco_ptr<Instruction>> instructions;
 
    /* loop header and merge blocks: check if all (linear) predecessors have been processed */
    for (ASSERTED unsigned pred : block->linear_preds)
@@ -870,16 +614,20 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
       if (!is_phi(phi))
          break;
 
-      /* if the phi is not spilled, add to instructions */
-      if (!phi->definitions[0].isTemp() ||
-          !ctx.spills_entry[block_idx].count(phi->definitions[0].getTemp())) {
-         instructions.emplace_back(std::move(phi));
-         continue;
+      for (const Operand& op : phi->operands) {
+         if (op.isTemp())
+            ctx.ssa_infos[op.tempId()].num_uses--;
       }
 
-      std::vector<unsigned>& preds =
+      /* The phi is not spilled */
+      if (!phi->definitions[0].isTemp() ||
+          !ctx.spills_entry[block_idx].count(phi->definitions[0].getTemp()))
+         continue;
+
+      Block::edge_vec& preds =
          phi->opcode == aco_opcode::p_phi ? block->logical_preds : block->linear_preds;
       uint32_t def_spill_id = ctx.spills_entry[block_idx][phi->definitions[0].getTemp()];
+      phi->definitions[0].setKill(true);
 
       for (unsigned i = 0; i < phi->operands.size(); i++) {
          if (phi->operands[i].isUndefined())
@@ -887,10 +635,11 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
 
          unsigned pred_idx = preds[i];
          Operand spill_op = phi->operands[i];
+         phi->operands[i] = Operand(phi->definitions[0].regClass());
 
          if (spill_op.isTemp()) {
-            assert(phi->operands[i].isKill());
-            Temp var = phi->operands[i].getTemp();
+            assert(spill_op.isKill());
+            Temp var = spill_op.getTemp();
 
             std::map<Temp, Temp>::iterator rename_it = ctx.renames[pred_idx].find(var);
             /* prevent the defining instruction from being DCE'd if it could be rematerialized */
@@ -905,6 +654,13 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
                continue;
             }
 
+            /* If the phi operand has the same name as the definition,
+             * add to predecessor's spilled variables, so that it gets
+             * skipped in the loop below.
+             */
+            if (var == phi->definitions[0].getTemp())
+               ctx.spills_exit[pred_idx][var] = def_spill_id;
+
             /* rename if necessary */
             if (rename_it != ctx.renames[pred_idx].end()) {
                spill_op.setTemp(rename_it->second);
@@ -912,17 +668,13 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
             }
          }
 
-         uint32_t spill_id = ctx.allocate_spill_id(phi->definitions[0].regClass());
-
-         /* add interferences and affinity */
+         /* add interferences */
          for (std::pair<Temp, uint32_t> pair : ctx.spills_exit[pred_idx])
-            ctx.add_interference(spill_id, pair.second);
-         ctx.add_affinity(def_spill_id, spill_id);
+            ctx.add_interference(def_spill_id, pair.second);
 
-         aco_ptr<Pseudo_instruction> spill{
-            create_instruction<Pseudo_instruction>(aco_opcode::p_spill, Format::PSEUDO, 2, 0)};
+         aco_ptr<Instruction> spill{create_instruction(aco_opcode::p_spill, Format::PSEUDO, 2, 0)};
          spill->operands[0] = spill_op;
-         spill->operands[1] = Operand::c32(spill_id);
+         spill->operands[1] = Operand::c32(def_spill_id);
          Block& pred = ctx.program->blocks[pred_idx];
          unsigned idx = pred.instructions.size();
          do {
@@ -932,22 +684,17 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
                   pred.instructions[idx]->opcode != aco_opcode::p_logical_end);
          std::vector<aco_ptr<Instruction>>::iterator it = std::next(pred.instructions.begin(), idx);
          pred.instructions.insert(it, std::move(spill));
-
-         /* Add the original name to predecessor's spilled variables */
-         if (spill_op.isTemp())
-            ctx.spills_exit[pred_idx][phi->operands[i].getTemp()] = spill_id;
       }
-
-      /* remove phi from instructions */
-      phi.reset();
    }
 
    /* iterate all (other) spilled variables for which to spill at the predecessor */
    // TODO: would be better to have them sorted: first vgprs and first with longest distance
    for (std::pair<Temp, uint32_t> pair : ctx.spills_entry[block_idx]) {
-      std::vector<unsigned> preds =
-         pair.first.is_linear() ? block->linear_preds : block->logical_preds;
+      /* if variable is not live-in, it must be from a phi: this works because of CSSA form */
+      if (!live_in.count(pair.first.id()))
+         continue;
 
+      Block::edge_vec& preds = pair.first.is_linear() ? block->linear_preds : block->logical_preds;
       for (unsigned pred_idx : preds) {
          /* variable is already spilled at predecessor */
          auto spilled = ctx.spills_exit[pred_idx].find(pair.first);
@@ -957,16 +704,22 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
             continue;
          }
 
-         /* variable is dead at predecessor, it must be from a phi: this works because of CSSA form */
-         if (!ctx.next_use_distances_end[pred_idx].count(pair.first))
-            continue;
+         /* If this variable is spilled through the entire loop, no need to re-spill.
+          * It can be reloaded from the same spill-slot it got at the loop-preheader.
+          * No need to add interferences since every spilled variable in the loop already
+          * interferes with the spilled loop-variables. Make sure that the spill_ids match.
+          */
+         const uint32_t loop_nest_depth = std::min(ctx.program->blocks[pred_idx].loop_nest_depth,
+                                                   ctx.program->blocks[block_idx].loop_nest_depth);
+         if (loop_nest_depth) {
+            auto spill = ctx.loop[loop_nest_depth - 1].spills.find(pair.first);
+            if (spill != ctx.loop[loop_nest_depth - 1].spills.end() && spill->second == pair.second)
+               continue;
+         }
 
          /* add interferences between spilled variable and predecessors exit spills */
-         for (std::pair<Temp, uint32_t> exit_spill : ctx.spills_exit[pred_idx]) {
-            if (exit_spill.first == pair.first)
-               continue;
+         for (std::pair<Temp, uint32_t> exit_spill : ctx.spills_exit[pred_idx])
             ctx.add_interference(exit_spill.second, pair.second);
-         }
 
          /* variable is in register at predecessor and has to be spilled */
          /* rename if necessary */
@@ -977,8 +730,7 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
             ctx.renames[pred_idx].erase(rename_it);
          }
 
-         aco_ptr<Pseudo_instruction> spill{
-            create_instruction<Pseudo_instruction>(aco_opcode::p_spill, Format::PSEUDO, 2, 0)};
+         aco_ptr<Instruction> spill{create_instruction(aco_opcode::p_spill, Format::PSEUDO, 2, 0)};
          spill->operands[0] = Operand(var);
          spill->operands[1] = Operand::c32(pair.second);
          Block& pred = ctx.program->blocks[pred_idx];
@@ -990,17 +742,20 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
                   pred.instructions[idx]->opcode != aco_opcode::p_logical_end);
          std::vector<aco_ptr<Instruction>>::iterator it = std::next(pred.instructions.begin(), idx);
          pred.instructions.insert(it, std::move(spill));
-         ctx.spills_exit[pred.index][pair.first] = pair.second;
       }
    }
 
    /* iterate phis for which operands to reload */
-   for (aco_ptr<Instruction>& phi : instructions) {
-      assert(phi->opcode == aco_opcode::p_phi || phi->opcode == aco_opcode::p_linear_phi);
+   for (aco_ptr<Instruction>& phi : block->instructions) {
+      if (!is_phi(phi))
+         break;
+      if (phi->definitions[0].isKill())
+         continue;
+
       assert(!phi->definitions[0].isTemp() ||
              !ctx.spills_entry[block_idx].count(phi->definitions[0].getTemp()));
 
-      std::vector<unsigned>& preds =
+      Block::edge_vec& preds =
          phi->opcode == aco_opcode::p_phi ? block->logical_preds : block->linear_preds;
       for (unsigned i = 0; i < phi->operands.size(); i++) {
          if (!phi->operands[i].isTemp())
@@ -1054,61 +809,53 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
    }
 
    /* iterate live variables for which to reload */
-   // TODO: reload at current block if variable is spilled on all predecessors
-   for (std::pair<const Temp, std::pair<uint32_t, uint32_t>>& pair :
-        ctx.next_use_distances_start[block_idx]) {
-      /* skip spilled variables */
-      if (ctx.spills_entry[block_idx].count(pair.first))
-         continue;
-      std::vector<unsigned> preds =
-         pair.first.is_linear() ? block->linear_preds : block->logical_preds;
+   for (unsigned t : live_in) {
+      const RegClass rc = ctx.program->temp_rc[t];
+      Temp var = Temp(t, rc);
 
-      /* variable is dead at predecessor, it must be from a phi */
-      bool is_dead = false;
-      for (unsigned pred_idx : preds) {
-         if (!ctx.next_use_distances_end[pred_idx].count(pair.first))
-            is_dead = true;
-      }
-      if (is_dead)
+      /* skip spilled variables */
+      if (ctx.spills_entry[block_idx].count(var))
          continue;
+
+      Block::edge_vec& preds = rc.is_linear() ? block->linear_preds : block->logical_preds;
       for (unsigned pred_idx : preds) {
-         /* the variable is not spilled at the predecessor */
-         if (!ctx.spills_exit[pred_idx].count(pair.first))
+         /* skip if the variable is not spilled at the predecessor */
+         if (!ctx.spills_exit[pred_idx].count(var))
             continue;
 
          /* variable is spilled at predecessor and has to be reloaded */
-         Temp new_name = ctx.program->allocateTmp(pair.first.regClass());
+         Temp new_name = ctx.program->allocateTmp(rc);
          Block& pred = ctx.program->blocks[pred_idx];
          unsigned idx = pred.instructions.size();
          do {
             assert(idx != 0);
             idx--;
-         } while (pair.first.type() == RegType::vgpr &&
+         } while (rc.type() == RegType::vgpr &&
                   pred.instructions[idx]->opcode != aco_opcode::p_logical_end);
          std::vector<aco_ptr<Instruction>>::iterator it = std::next(pred.instructions.begin(), idx);
 
          aco_ptr<Instruction> reload =
-            do_reload(ctx, pair.first, new_name, ctx.spills_exit[pred.index][pair.first]);
+            do_reload(ctx, var, new_name, ctx.spills_exit[pred.index][var]);
          pred.instructions.insert(it, std::move(reload));
 
-         ctx.spills_exit[pred.index].erase(pair.first);
-         ctx.renames[pred.index][pair.first] = new_name;
+         ctx.spills_exit[pred.index].erase(var);
+         ctx.renames[pred.index][var] = new_name;
       }
 
       /* check if we have to create a new phi for this variable */
       Temp rename = Temp();
       bool is_same = true;
       for (unsigned pred_idx : preds) {
-         if (!ctx.renames[pred_idx].count(pair.first)) {
+         if (!ctx.renames[pred_idx].count(var)) {
             if (rename == Temp())
-               rename = pair.first;
+               rename = var;
             else
-               is_same = rename == pair.first;
+               is_same = rename == var;
          } else {
             if (rename == Temp())
-               rename = ctx.renames[pred_idx][pair.first];
+               rename = ctx.renames[pred_idx][var];
             else
-               is_same = rename == ctx.renames[pred_idx][pair.first];
+               is_same = rename == ctx.renames[pred_idx][var];
          }
 
          if (!is_same)
@@ -1117,18 +864,17 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
 
       if (!is_same) {
          /* the variable was renamed differently in the predecessors: we have to create a phi */
-         aco_opcode opcode = pair.first.is_linear() ? aco_opcode::p_linear_phi : aco_opcode::p_phi;
-         aco_ptr<Pseudo_instruction> phi{
-            create_instruction<Pseudo_instruction>(opcode, Format::PSEUDO, preds.size(), 1)};
-         rename = ctx.program->allocateTmp(pair.first.regClass());
+         aco_opcode opcode = rc.is_linear() ? aco_opcode::p_linear_phi : aco_opcode::p_phi;
+         aco_ptr<Instruction> phi{create_instruction(opcode, Format::PSEUDO, preds.size(), 1)};
+         rename = ctx.program->allocateTmp(rc);
          for (unsigned i = 0; i < phi->operands.size(); i++) {
             Temp tmp;
-            if (ctx.renames[preds[i]].count(pair.first)) {
-               tmp = ctx.renames[preds[i]][pair.first];
+            if (ctx.renames[preds[i]].count(var)) {
+               tmp = ctx.renames[preds[i]][var];
             } else if (preds[i] >= block_idx) {
                tmp = rename;
             } else {
-               tmp = pair.first;
+               tmp = var;
                /* prevent the defining instruction from being DCE'd if it could be rematerialized */
                if (ctx.remat.count(tmp))
                   ctx.unused_remats.erase(ctx.remat[tmp].instr);
@@ -1136,34 +882,14 @@ add_coupling_code(spill_ctx& ctx, Block* block, unsigned block_idx)
             phi->operands[i] = Operand(tmp);
          }
          phi->definitions[0] = Definition(rename);
-         instructions.emplace_back(std::move(phi));
+         phi->register_demand = block->live_in_demand;
+         block->instructions.insert(block->instructions.begin(), std::move(phi));
       }
 
       /* the variable was renamed: add new name to renames */
-      if (!(rename == Temp() || rename == pair.first))
-         ctx.renames[block_idx][pair.first] = rename;
+      if (!(rename == Temp() || rename == var))
+         ctx.renames[block_idx][var] = rename;
    }
-
-   /* combine phis with instructions */
-   unsigned idx = 0;
-   while (!block->instructions[idx]) {
-      idx++;
-   }
-
-   if (!ctx.processed[block_idx]) {
-      assert(!(block->kind & block_kind_loop_header));
-      RegisterDemand demand_before = get_demand_before(ctx, block_idx, idx);
-      ctx.register_demand[block->index].erase(ctx.register_demand[block->index].begin(),
-                                              ctx.register_demand[block->index].begin() + idx);
-      ctx.register_demand[block->index].insert(ctx.register_demand[block->index].begin(),
-                                               instructions.size(), demand_before);
-   }
-
-   std::vector<aco_ptr<Instruction>>::iterator start = std::next(block->instructions.begin(), idx);
-   instructions.insert(
-      instructions.end(), std::move_iterator<std::vector<aco_ptr<Instruction>>::iterator>(start),
-      std::move_iterator<std::vector<aco_ptr<Instruction>>::iterator>(block->instructions.end()));
-   block->instructions = std::move(instructions);
 }
 
 void
@@ -1177,16 +903,15 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
    /* phis are handled separately */
    while (block->instructions[idx]->opcode == aco_opcode::p_phi ||
           block->instructions[idx]->opcode == aco_opcode::p_linear_phi) {
+      const Definition def = block->instructions[idx]->definitions[0];
+      if (def.isTemp() && !def.isKill() && def.tempId() < ctx.ssa_infos.size())
+         ctx.program->live.live_in[block_idx].insert(def.tempId());
       instructions.emplace_back(std::move(block->instructions[idx++]));
    }
 
-   if (block->register_demand.exceeds(ctx.target_pressure)) {
-      update_local_next_uses(ctx, block, ctx.local_next_use_distance);
-   } else {
-      /* We won't use local_next_use_distance, so no initialization needed */
-   }
-
    auto& current_spills = ctx.spills_exit[block_idx];
+
+   std::vector<Temp> call_spills;
 
    while (idx < block->instructions.size()) {
       aco_ptr<Instruction>& instr = block->instructions[idx];
@@ -1202,12 +927,207 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
 
       std::map<Temp, std::pair<Temp, uint32_t>> reloads;
 
+      if (!call_spills.empty()) {
+         RegisterDemand demand = instr->register_demand;
+         while (!call_spills.empty() &&
+                !(demand - spilled_registers + call_spills.back()).exceeds(ctx.target_pressure)) {
+            Temp old_tmp = call_spills.back();
+            call_spills.pop_back();
+
+            Temp new_tmp = ctx.program->allocateTmp(old_tmp.regClass());
+            ctx.renames[block_idx][old_tmp] = new_tmp;
+            reloads[old_tmp] = std::make_pair(new_tmp, current_spills[old_tmp]);
+            current_spills.erase(old_tmp);
+            spilled_registers -= new_tmp;
+         }
+         call_spills.clear();
+      }
+
       /* rename and reload operands */
       for (Operand& op : instr->operands) {
          if (!op.isTemp())
             continue;
-         if (!current_spills.count(op.getTemp())) {
-            /* the Operand is in register: check if it was renamed */
+
+         if (op.isFirstKill())
+            ctx.program->live.live_in[block_idx].erase(op.tempId());
+         ctx.ssa_infos[op.tempId()].num_uses--;
+
+         if (!current_spills.count(op.getTemp()))
+            continue;
+
+         /* the Operand is spilled: add it to reloads */
+         Temp new_tmp = ctx.program->allocateTmp(op.regClass());
+         ctx.renames[block_idx][op.getTemp()] = new_tmp;
+         reloads[op.getTemp()] = std::make_pair(new_tmp, current_spills[op.getTemp()]);
+         current_spills.erase(op.getTemp());
+         spilled_registers -= new_tmp;
+      }
+
+      /* check if register demand is low enough during and after the current instruction */
+      if (block->register_demand.exceeds(ctx.target_pressure) || instr->isCall()) {
+         RegisterDemand new_demand = instr->register_demand;
+         std::optional<RegisterDemand> live_changes;
+
+         /* if reg pressure is too high, spill variable with furthest next use */
+         while (true) {
+            bool needs_spill = (new_demand - spilled_registers).exceeds(ctx.target_pressure);
+            if (instr->isCall()) {
+               RegisterDemand call_preserved_limit = instr->call().callee_preserved_limit;
+
+               /* Exclude the linear VGPRs created for spilling SGPRs from the limit,
+                * if they are placed in clobbered register ranges (i.e. the preserved limit
+                * can't fit all of them). The preserved spiller will take care of those. */
+               call_preserved_limit.vgpr =
+                  MAX2(call_preserved_limit.vgpr - (int16_t)ctx.extra_vgprs, 0);
+
+               needs_spill |= (instr->call().caller_preserved_demand - spilled_registers)
+                                 .exceeds(call_preserved_limit);
+            }
+            if (!needs_spill)
+               break;
+
+            float score = 0.0;
+            Temp to_spill = Temp();
+            bool spill_is_operand = false;
+            bool spill_is_clobbered = false;
+            unsigned respill_slot = -1u;
+            unsigned do_rematerialize = 0;
+            unsigned avoid_respill = 0;
+
+            RegType type = RegType::sgpr;
+            bool spill_vgpr = new_demand.vgpr - spilled_registers.vgpr > ctx.target_pressure.vgpr;
+            if (instr->isCall()) {
+               RegisterDemand call_preserved_limit = instr->call().callee_preserved_limit;
+               call_preserved_limit.vgpr =
+                  MAX2(call_preserved_limit.vgpr - (int16_t)ctx.extra_vgprs, 0);
+               spill_vgpr |= instr->call().caller_preserved_demand.vgpr - spilled_registers.vgpr >
+                             call_preserved_limit.vgpr;
+            }
+            if (spill_vgpr)
+               type = RegType::vgpr;
+
+            for (unsigned t : ctx.program->live.live_in[block_idx]) {
+               RegClass rc = ctx.program->temp_rc[t];
+               Temp var = Temp(t, rc);
+               if (rc.type() != type || current_spills.count(var) || rc.is_linear_vgpr() ||
+                   !is_spillable(ctx, var))
+                  continue;
+
+               unsigned can_rematerialize = ctx.remat.count(var);
+               unsigned loop_variable = block->loop_nest_depth && ctx.loop.back().spills.count(var);
+               if (avoid_respill > loop_variable || do_rematerialize > can_rematerialize)
+                  continue;
+
+               if (can_rematerialize > do_rematerialize || loop_variable > avoid_respill ||
+                   ctx.ssa_infos[t].score() > score) {
+                  bool is_operand = false;
+                  bool is_clobbered = false;
+                  bool can_spill = true;
+                  for (auto& op : instr->operands) {
+                     if (!op.isTemp() || op.getTemp() != var)
+                        continue;
+                     if (op.isLateKill() || op.isKill()) {
+                        can_spill = false;
+                        break;
+                     }
+                     /* Spilling vector operands causes us to emit a split_vector, increasing live
+                      * state temporarily. This is ok when we have enough register headroom (when
+                      * spilling calls), but causes spilling to fail otherwise.
+                      */
+                     if (op.size() > 1) {
+                        RegisterDemand before = new_demand - spilled_registers;
+                        before -= get_temp_registers(instr.get()) - get_live_changes(instr.get());
+                        if ((before + op.getTemp()).exceeds(ctx.target_pressure)) {
+                           can_spill = false;
+                           break;
+                        }
+                     }
+
+                     if (!live_changes)
+                        live_changes = get_temp_reg_changes(instr.get());
+
+                     /* Don't spill operands if killing operands won't help with register pressure */
+                     if (!instr->isCall() && !op.isClobbered() && RegisterDemand(op.getTemp()).exceeds(*live_changes)) {
+                        can_spill = false;
+                        break;
+                     }
+                     if (instr->isCall() && !op.isClobbered()) {
+                        can_spill = false;
+                        break;
+                     }
+
+                     is_operand = true;
+                     is_clobbered = op.isClobbered();
+                     break;
+                  }
+                  if (!can_spill)
+                     continue;
+
+                  bool is_spilled_operand = is_operand && reloads.count(var);
+
+                  to_spill = var;
+                  score = ctx.ssa_infos[t].score();
+                  do_rematerialize = can_rematerialize;
+                  avoid_respill = loop_variable || is_spilled_operand;
+                  spill_is_operand = is_operand;
+                  spill_is_clobbered = is_clobbered;
+
+                  /* This variable is spilled at the loop-header of the current loop.
+                   * Re-use the spill-slot in order to avoid an extra store.
+                   */
+                  if (loop_variable)
+                     respill_slot = ctx.loop.back().spills[var];
+                  else if (is_spilled_operand)
+                     respill_slot = reloads[var].second;
+               }
+            }
+            assert(to_spill != Temp());
+
+            if (spill_is_operand) {
+               /* We might not be able to spill all operands. Keep live_changes up-to-date so we
+                * stop when we spilled every operand we can.
+                */
+               if (!spill_is_clobbered)
+                  *live_changes -= to_spill;
+            }
+
+            if (avoid_respill) {
+               current_spills[to_spill] = respill_slot;
+               spilled_registers += to_spill;
+               continue;
+            }
+
+            uint32_t spill_id = ctx.add_to_spills(to_spill, current_spills);
+            if (instr->isCall())
+               call_spills.emplace_back(to_spill);
+
+            /* add interferences with reloads */
+            for (std::pair<const Temp, std::pair<Temp, uint32_t>>& pair : reloads)
+               ctx.add_interference(spill_id, pair.second.second);
+
+            spilled_registers += to_spill;
+
+            /* rename if necessary */
+            if (ctx.renames[block_idx].count(to_spill)) {
+               to_spill = ctx.renames[block_idx][to_spill];
+            }
+
+            /* add spill to new instructions */
+            aco_ptr<Instruction> spill{
+               create_instruction(aco_opcode::p_spill, Format::PSEUDO, 2, 0)};
+            spill->operands[0] = Operand(to_spill);
+            spill->operands[1] = Operand::c32(spill_id);
+            instructions.emplace_back(std::move(spill));
+         }
+      }
+
+      for (const Definition& def : instr->definitions) {
+         if (def.isTemp() && !def.isKill())
+            ctx.program->live.live_in[block_idx].insert(def.tempId());
+      }
+      /* rename operands */
+      for (Operand& op : instr->operands) {
+         if (op.isTemp()) {
             auto rename_it = ctx.renames[block_idx].find(op.getTemp());
             if (rename_it != ctx.renames[block_idx].end()) {
                op.setTemp(rename_it->second);
@@ -1218,77 +1138,13 @@ process_block(spill_ctx& ctx, unsigned block_idx, Block* block, RegisterDemand s
                   ctx.unused_remats.erase(remat_it->second.instr);
                }
             }
-            continue;
-         }
-         /* the Operand is spilled: add it to reloads */
-         Temp new_tmp = ctx.program->allocateTmp(op.regClass());
-         ctx.renames[block_idx][op.getTemp()] = new_tmp;
-         reloads[new_tmp] = std::make_pair(op.getTemp(), current_spills[op.getTemp()]);
-         current_spills.erase(op.getTemp());
-         op.setTemp(new_tmp);
-         spilled_registers -= new_tmp;
-      }
-
-      /* check if register demand is low enough before and after the current instruction */
-      if (block->register_demand.exceeds(ctx.target_pressure)) {
-
-         RegisterDemand new_demand = ctx.register_demand[block_idx][idx];
-         new_demand.update(get_demand_before(ctx, block_idx, idx));
-
-         assert(!ctx.local_next_use_distance.empty());
-
-         /* if reg pressure is too high, spill variable with furthest next use */
-         while ((new_demand - spilled_registers).exceeds(ctx.target_pressure)) {
-            unsigned distance = 0;
-            Temp to_spill;
-            bool do_rematerialize = false;
-            RegType type = RegType::sgpr;
-            if (new_demand.vgpr - spilled_registers.vgpr > ctx.target_pressure.vgpr)
-               type = RegType::vgpr;
-
-            for (std::pair<Temp, uint32_t> pair : ctx.local_next_use_distance[idx]) {
-               if (pair.first.type() != type)
-                  continue;
-               bool can_rematerialize = ctx.remat.count(pair.first);
-               if (((pair.second > distance && can_rematerialize == do_rematerialize) ||
-                    (can_rematerialize && !do_rematerialize && pair.second > idx)) &&
-                   !current_spills.count(pair.first)) {
-                  to_spill = pair.first;
-                  distance = pair.second;
-                  do_rematerialize = can_rematerialize;
-               }
-            }
-
-            assert(distance != 0 && distance > idx);
-            uint32_t spill_id = ctx.allocate_spill_id(to_spill.regClass());
-
-            /* add interferences with currently spilled variables */
-            for (std::pair<Temp, uint32_t> pair : current_spills)
-               ctx.add_interference(spill_id, pair.second);
-            for (std::pair<const Temp, std::pair<Temp, uint32_t>>& pair : reloads)
-               ctx.add_interference(spill_id, pair.second.second);
-
-            current_spills[to_spill] = spill_id;
-            spilled_registers += to_spill;
-
-            /* rename if necessary */
-            if (ctx.renames[block_idx].count(to_spill)) {
-               to_spill = ctx.renames[block_idx][to_spill];
-            }
-
-            /* add spill to new instructions */
-            aco_ptr<Pseudo_instruction> spill{
-               create_instruction<Pseudo_instruction>(aco_opcode::p_spill, Format::PSEUDO, 2, 0)};
-            spill->operands[0] = Operand(to_spill);
-            spill->operands[1] = Operand::c32(spill_id);
-            instructions.emplace_back(std::move(spill));
          }
       }
 
       /* add reloads and instruction to new instructions */
       for (std::pair<const Temp, std::pair<Temp, uint32_t>>& pair : reloads) {
          aco_ptr<Instruction> reload =
-            do_reload(ctx, pair.second.first, pair.first, pair.second.second);
+            do_reload(ctx, pair.first, pair.second.first, pair.second.second);
          instructions.emplace_back(std::move(reload));
       }
       instructions.emplace_back(std::move(instr));
@@ -1306,35 +1162,14 @@ spill_block(spill_ctx& ctx, unsigned block_idx)
    /* determine set of variables which are spilled at the beginning of the block */
    RegisterDemand spilled_registers = init_live_in_vars(ctx, block, block_idx);
 
-   /* add interferences for spilled variables */
-   for (auto it = ctx.spills_entry[block_idx].begin(); it != ctx.spills_entry[block_idx].end();
-        ++it) {
-      for (auto it2 = std::next(it); it2 != ctx.spills_entry[block_idx].end(); ++it2)
-         ctx.add_interference(it->second, it2->second);
-   }
-
-   bool is_loop_header = block->loop_nest_depth && ctx.loop_header.top()->index == block_idx;
-   if (!is_loop_header) {
+   if (!(block->kind & block_kind_loop_header)) {
       /* add spill/reload code on incoming control flow edges */
-      add_coupling_code(ctx, block, block_idx);
-   }
-
-   const auto& current_spills = ctx.spills_entry[block_idx];
-
-   /* check conditions to process this block */
-   bool process = (block->register_demand - spilled_registers).exceeds(ctx.target_pressure) ||
-                  !ctx.renames[block_idx].empty() || ctx.unused_remats.size();
-
-   for (auto it = current_spills.begin(); !process && it != current_spills.end(); ++it) {
-      if (ctx.next_use_distances_start[block_idx].at(it->first).first == block_idx)
-         process = true;
+      add_coupling_code(ctx, block, ctx.program->live.live_in[block_idx]);
    }
 
    assert(ctx.spills_exit[block_idx].empty());
-   ctx.spills_exit[block_idx] = current_spills;
-   if (process) {
-      process_block(ctx, block_idx, block, spilled_registers);
-   }
+   ctx.spills_exit[block_idx] = ctx.spills_entry[block_idx];
+   process_block(ctx, block_idx, block, spilled_registers);
 
    ctx.processed[block_idx] = true;
 
@@ -1343,129 +1178,54 @@ spill_block(spill_ctx& ctx, unsigned block_idx)
        ctx.program->blocks[block_idx + 1].loop_nest_depth >= block->loop_nest_depth)
       return;
 
-   Block* loop_header = ctx.loop_header.top();
+   uint32_t loop_header_idx = ctx.loop.back().index;
 
    /* preserve original renames at end of loop header block */
-   aco::map<Temp, Temp> renames = std::move(ctx.renames[loop_header->index]);
+   aco::map<Temp, Temp> renames = std::move(ctx.renames[loop_header_idx]);
 
    /* add coupling code to all loop header predecessors */
-   add_coupling_code(ctx, loop_header, loop_header->index);
+   for (unsigned t : ctx.loop.back().live_in)
+      ctx.ssa_infos[t].num_uses--;
+   add_coupling_code(ctx, &ctx.program->blocks[loop_header_idx], ctx.loop.back().live_in);
+   renames.swap(ctx.renames[loop_header_idx]);
+
+   /* remove loop header info from stack */
+   ctx.loop.pop_back();
+   if (renames.empty())
+      return;
+
+   /* Add the new renames to each block */
+   for (std::pair<Temp, Temp> rename : renames) {
+      /* If there is already a rename, don't overwrite it. */
+      for (unsigned idx = loop_header_idx; idx <= block_idx; idx++)
+         ctx.renames[idx].insert(rename);
+   }
 
    /* propagate new renames through loop: i.e. repair the SSA */
-   renames.swap(ctx.renames[loop_header->index]);
-   for (std::pair<Temp, Temp> rename : renames) {
-      for (unsigned idx = loop_header->index; idx <= block_idx; idx++) {
-         Block& current = ctx.program->blocks[idx];
-         std::vector<aco_ptr<Instruction>>::iterator instr_it = current.instructions.begin();
-
-         /* first rename phis */
-         while (instr_it != current.instructions.end()) {
-            aco_ptr<Instruction>& phi = *instr_it;
-            if (phi->opcode != aco_opcode::p_phi && phi->opcode != aco_opcode::p_linear_phi)
-               break;
-            /* no need to rename the loop header phis once again. this happened in
-             * add_coupling_code() */
-            if (idx == loop_header->index) {
-               instr_it++;
-               continue;
-            }
-
-            for (Operand& op : phi->operands) {
-               if (!op.isTemp())
-                  continue;
-               if (op.getTemp() == rename.first)
-                  op.setTemp(rename.second);
-            }
-            instr_it++;
-         }
-
-         /* variable is not live at beginning of this block */
-         if (ctx.next_use_distances_start[idx].count(rename.first) == 0)
+   for (unsigned idx = loop_header_idx; idx <= block_idx; idx++) {
+      Block& current = ctx.program->blocks[idx];
+      /* rename all uses in this block */
+      for (aco_ptr<Instruction>& instr : current.instructions) {
+         /* no need to rename the loop header phis once again. */
+         if (idx == loop_header_idx && is_phi(instr))
             continue;
 
-         /* if the variable is live at the block's exit, add rename */
-         if (ctx.next_use_distances_end[idx].count(rename.first) != 0)
-            ctx.renames[idx].insert(rename);
+         for (Operand& op : instr->operands) {
+            if (!op.isTemp())
+               continue;
 
-         /* rename all uses in this block */
-         bool renamed = false;
-         while (!renamed && instr_it != current.instructions.end()) {
-            aco_ptr<Instruction>& instr = *instr_it;
-            for (Operand& op : instr->operands) {
-               if (!op.isTemp())
-                  continue;
-               if (op.getTemp() == rename.first) {
-                  op.setTemp(rename.second);
-                  /* we can stop with this block as soon as the variable is spilled */
-                  if (instr->opcode == aco_opcode::p_spill)
-                     renamed = true;
-               }
-            }
-            instr_it++;
+            auto rename = renames.find(op.getTemp());
+            if (rename != renames.end())
+               op.setTemp(rename->second);
          }
       }
    }
-
-   /* remove loop header info from stack */
-   ctx.loop_header.pop();
-}
-
-Temp
-load_scratch_resource(spill_ctx& ctx, Builder& bld, bool apply_scratch_offset)
-{
-   Temp private_segment_buffer = ctx.program->private_segment_buffer;
-   if (!private_segment_buffer.bytes()) {
-      Temp addr_lo =
-         bld.sop1(aco_opcode::p_load_symbol, bld.def(s1), Operand::c32(aco_symbol_scratch_addr_lo));
-      Temp addr_hi =
-         bld.sop1(aco_opcode::p_load_symbol, bld.def(s1), Operand::c32(aco_symbol_scratch_addr_hi));
-      private_segment_buffer =
-         bld.pseudo(aco_opcode::p_create_vector, bld.def(s2), addr_lo, addr_hi);
-   } else if (ctx.program->stage.hw != AC_HW_COMPUTE_SHADER) {
-      private_segment_buffer =
-         bld.smem(aco_opcode::s_load_dwordx2, bld.def(s2), private_segment_buffer, Operand::zero());
-   }
-
-   if (apply_scratch_offset) {
-      Temp addr_lo = bld.tmp(s1);
-      Temp addr_hi = bld.tmp(s1);
-      bld.pseudo(aco_opcode::p_split_vector, Definition(addr_lo), Definition(addr_hi),
-                 private_segment_buffer);
-
-      Temp carry = bld.tmp(s1);
-      addr_lo = bld.sop2(aco_opcode::s_add_u32, bld.def(s1), bld.scc(Definition(carry)), addr_lo,
-                         ctx.program->scratch_offset);
-      addr_hi = bld.sop2(aco_opcode::s_addc_u32, bld.def(s1), bld.def(s1, scc), addr_hi,
-                         Operand::c32(0), bld.scc(carry));
-
-      private_segment_buffer =
-         bld.pseudo(aco_opcode::p_create_vector, bld.def(s2), addr_lo, addr_hi);
-   }
-
-   uint32_t rsrc_conf =
-      S_008F0C_ADD_TID_ENABLE(1) | S_008F0C_INDEX_STRIDE(ctx.program->wave_size == 64 ? 3 : 2);
-
-   if (ctx.program->gfx_level >= GFX10) {
-      rsrc_conf |= S_008F0C_FORMAT(V_008F0C_GFX10_FORMAT_32_FLOAT) |
-                   S_008F0C_OOB_SELECT(V_008F0C_OOB_SELECT_RAW) |
-                   S_008F0C_RESOURCE_LEVEL(ctx.program->gfx_level < GFX11);
-   } else if (ctx.program->gfx_level <= GFX7) {
-      /* dfmt modifies stride on GFX8/GFX9 when ADD_TID_EN=1 */
-      rsrc_conf |= S_008F0C_NUM_FORMAT(V_008F0C_BUF_NUM_FORMAT_FLOAT) |
-                   S_008F0C_DATA_FORMAT(V_008F0C_BUF_DATA_FORMAT_32);
-   }
-   /* older generations need element size = 4 bytes. element size removed in GFX9 */
-   if (ctx.program->gfx_level <= GFX8)
-      rsrc_conf |= S_008F0C_ELEMENT_SIZE(1);
-
-   return bld.pseudo(aco_opcode::p_create_vector, bld.def(s4), private_segment_buffer,
-                     Operand::c32(-1u), Operand::c32(rsrc_conf));
 }
 
 void
 setup_vgpr_spill_reload(spill_ctx& ctx, Block& block,
                         std::vector<aco_ptr<Instruction>>& instructions, uint32_t spill_slot,
-                        Temp& scratch_offset, unsigned* offset)
+                        unsigned temp_size, Operand* scratch_offset, unsigned* offset)
 {
    uint32_t scratch_size = ctx.program->config->scratch_bytes_per_wave / ctx.program->wave_size;
 
@@ -1474,28 +1234,48 @@ setup_vgpr_spill_reload(spill_ctx& ctx, Block& block,
       offset_range =
          ctx.program->dev.scratch_global_offset_max - ctx.program->dev.scratch_global_offset_min;
    } else {
-      if (scratch_size < 4095)
-         offset_range = 4095 - scratch_size;
+      if (scratch_size < ctx.program->dev.buf_offset_max)
+         offset_range = ctx.program->dev.buf_offset_max - scratch_size;
       else
          offset_range = 0;
    }
 
-   bool overflow = (ctx.vgpr_spill_slots - 1) * 4 > offset_range;
+   assert(spill_slot >= ctx.max_lds_spill_slots);
+   spill_slot -= ctx.max_lds_spill_slots;
+   bool overflow = (ctx.vgpr_spill_slots - ctx.max_lds_spill_slots - 1) * 4 > offset_range;
 
    Builder rsrc_bld(ctx.program);
+   unsigned bld_block = block.index;
    if (block.kind & block_kind_top_level) {
       rsrc_bld.reset(&instructions);
    } else if (ctx.scratch_rsrc == Temp() && (!overflow || ctx.program->gfx_level < GFX9)) {
-      Block* tl_block = &block;
-      while (!(tl_block->kind & block_kind_top_level))
-         tl_block = &ctx.program->blocks[tl_block->linear_idom];
+      Block* tl_block = nullptr;
+      for (int i = block.index; i >= 0; i--) {
+         if (ctx.program->blocks[i].kind & block_kind_contains_call)
+            break;
+         /* If we're in a loop, there may be calls later in the loop where a scratch_rsrc may
+          * not be present, so we can't create any outside of the loop and use them here.
+          */
+         if (ctx.program->has_call && block.loop_nest_depth > 0 &&
+             (ctx.program->blocks[i].kind & block_kind_loop_header))
+            break;
+         if (ctx.program->blocks[i].kind & block_kind_top_level) {
+            tl_block = &ctx.program->blocks[i];
+            break;
+         }
+      }
 
-      /* find p_logical_end */
-      std::vector<aco_ptr<Instruction>>& prev_instructions = tl_block->instructions;
-      unsigned idx = prev_instructions.size() - 1;
-      while (prev_instructions[idx]->opcode != aco_opcode::p_logical_end)
-         idx--;
-      rsrc_bld.reset(&prev_instructions, std::next(prev_instructions.begin(), idx));
+      if (tl_block) {
+         /* find p_logical_end */
+         std::vector<aco_ptr<Instruction>>& prev_instructions = tl_block->instructions;
+         unsigned idx = prev_instructions.size() - 1;
+         while (prev_instructions[idx]->opcode != aco_opcode::p_logical_end)
+            idx--;
+         rsrc_bld.reset(&prev_instructions, std::next(prev_instructions.begin(), idx));
+         bld_block = tl_block->index;
+      } else {
+         rsrc_bld.reset(&instructions);
+      }
    }
 
    /* If spilling overflows the constant offset range at any point, we need to emit the soffset
@@ -1511,28 +1291,70 @@ setup_vgpr_spill_reload(spill_ctx& ctx, Block& block,
 
       if (ctx.scratch_rsrc == Temp() || overflow) {
          int32_t saddr = scratch_size - ctx.program->dev.scratch_global_offset_min;
-         if ((int32_t)*offset > (int32_t)ctx.program->dev.scratch_global_offset_max) {
+         int32_t last_offset = (int32_t)*offset + (temp_size - 1) * 4;
+         if (last_offset > (int32_t)ctx.program->dev.scratch_global_offset_max) {
             saddr += (int32_t)*offset;
             *offset = 0;
          }
 
          /* GFX9+ uses scratch_* instructions, which don't use a resource. */
-         ctx.scratch_rsrc = offset_bld.copy(offset_bld.def(s1), Operand::c32(saddr));
+         if (ctx.program->stack_ptr.id())
+            ctx.scratch_rsrc =
+               offset_bld.sop2(aco_opcode::s_add_u32, offset_bld.def(s1), Definition(scc, s1),
+                               Operand(ctx.program->stack_ptr), Operand::c32(saddr));
+         else
+            ctx.scratch_rsrc = offset_bld.copy(offset_bld.def(s1), Operand::c32(saddr));
+         ctx.scratch_rsrc_block = bld_block;
       }
    } else {
-      if (ctx.scratch_rsrc == Temp())
-         ctx.scratch_rsrc = load_scratch_resource(ctx, rsrc_bld, overflow);
+      if (ctx.scratch_rsrc == Temp()) {
+         ctx.scratch_rsrc = load_scratch_resource(ctx.program, rsrc_bld, ctx.resume_idx, overflow);
+         ctx.scratch_rsrc_block = bld_block;
+      }
 
       if (overflow) {
          uint32_t soffset =
             ctx.program->config->scratch_bytes_per_wave + *offset * ctx.program->wave_size;
          *offset = 0;
 
-         scratch_offset = offset_bld.copy(offset_bld.def(s1), Operand::c32(soffset));
+         *scratch_offset = offset_bld.copy(offset_bld.def(s1), Operand::c32(soffset));
       } else {
+         if (scratch_offset->isUndefined())
+            *scratch_offset = Operand::zero();
          *offset += scratch_size;
       }
    }
+}
+
+uint32_t
+setup_vgpr_spill_reload_lds(spill_ctx& ctx, Block& block,
+                            std::vector<aco_ptr<Instruction>>& instructions, uint32_t spill_slot)
+{
+   uint32_t offset = align(ctx.program->config->lds_size, 4);
+   offset += spill_slot * ctx.program->workgroup_size * 4;
+
+   assert(offset < UINT16_MAX);
+
+   if (!ctx.lds_m0_zero.id()) {
+      Builder bld(ctx.program);
+      if (block.kind & block_kind_top_level) {
+         bld.reset(&instructions);
+      } else {
+         Block* tl_block = &block;
+         while (!(tl_block->kind & block_kind_top_level))
+            tl_block = &ctx.program->blocks[tl_block->linear_idom];
+
+         /* find p_logical_end */
+         std::vector<aco_ptr<Instruction>>& prev_instructions = tl_block->instructions;
+         unsigned idx = prev_instructions.size() - 1;
+         while (prev_instructions[idx]->opcode != aco_opcode::p_logical_end)
+            idx--;
+         bld.reset(&prev_instructions, std::next(prev_instructions.begin(), idx));
+      }
+      ctx.lds_m0_zero = bld.copy(bld.def(s1, m0), Operand::c32(0));
+   }
+
+   return offset;
 }
 
 void
@@ -1543,10 +1365,23 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
 
    uint32_t spill_id = spill->operands[1].constantValue();
    uint32_t spill_slot = slots[spill_id];
+   uint32_t slot_count = spill->operands[0].size();
+   uint32_t lds_slots = spill_slot < ctx.max_lds_spill_slots
+                           ? MIN2(ctx.max_lds_spill_slots - spill_slot, slot_count)
+                           : 0;
+   uint32_t scratch_slots = slot_count - lds_slots;
 
-   Temp scratch_offset = ctx.program->scratch_offset;
+   Operand scratch_offset;
+   if (!ctx.program->scratch_offsets.empty())
+      scratch_offset = Operand(ctx.program->scratch_offsets[ctx.resume_idx]);
    unsigned offset;
-   setup_vgpr_spill_reload(ctx, block, instructions, spill_slot, scratch_offset, &offset);
+   if (scratch_slots)
+      setup_vgpr_spill_reload(ctx, block, instructions, spill_slot + lds_slots, scratch_slots,
+                              &scratch_offset, &offset);
+
+   unsigned lds_offset = 0;
+   if (lds_slots)
+      lds_offset = setup_vgpr_spill_reload_lds(ctx, block, instructions, spill_slot);
 
    assert(spill->operands[0].isTemp());
    Temp temp = spill->operands[0].getTemp();
@@ -1554,30 +1389,40 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
 
    Builder bld(ctx.program, &instructions);
    if (temp.size() > 1) {
-      Instruction* split{create_instruction<Pseudo_instruction>(aco_opcode::p_split_vector,
-                                                                Format::PSEUDO, 1, temp.size())};
+      const unsigned workgroup_size = ctx.program->workgroup_size;
+      Instruction* split{
+         create_instruction(aco_opcode::p_split_vector, Format::PSEUDO, 1, temp.size())};
       split->operands[0] = Operand(temp);
       for (unsigned i = 0; i < temp.size(); i++)
          split->definitions[i] = bld.def(v1);
       bld.insert(split);
-      for (unsigned i = 0; i < temp.size(); i++, offset += 4) {
+      for (unsigned i = 0; i < temp.size(); i++) {
          Temp elem = split->definitions[i].getTemp();
-         if (ctx.program->gfx_level >= GFX9) {
+         if (i < lds_slots) {
+            bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), elem, lds_offset);
+            lds_offset += workgroup_size * 4;
+         } else if (ctx.program->gfx_level >= GFX9) {
             bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, elem,
                         offset, memory_sync_info(storage_vgpr_spill, semantic_private));
+            offset += 4;
          } else {
             Instruction* instr = bld.mubuf(aco_opcode::buffer_store_dword, ctx.scratch_rsrc,
-                                           Operand(v1), scratch_offset, elem, offset, false, true);
+                                           Operand(v1), scratch_offset, elem, offset, false);
             instr->mubuf().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+            instr->mubuf().cache.value = ac_swizzled;
+            offset += 4;
          }
       }
+   } else if (lds_slots) {
+      bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), temp, lds_offset);
    } else if (ctx.program->gfx_level >= GFX9) {
       bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, temp, offset,
                   memory_sync_info(storage_vgpr_spill, semantic_private));
    } else {
       Instruction* instr = bld.mubuf(aco_opcode::buffer_store_dword, ctx.scratch_rsrc, Operand(v1),
-                                     scratch_offset, temp, offset, false, true);
+                                     scratch_offset, temp, offset, false);
       instr->mubuf().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+      instr->mubuf().cache.value = ac_swizzled;
    }
 }
 
@@ -1587,40 +1432,64 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
 {
    uint32_t spill_id = reload->operands[0].constantValue();
    uint32_t spill_slot = slots[spill_id];
+   uint32_t slot_count = reload->definitions[0].size();
+   uint32_t lds_slots = spill_slot < ctx.max_lds_spill_slots
+                           ? MIN2(ctx.max_lds_spill_slots - spill_slot, slot_count)
+                           : 0;
+   uint32_t scratch_slots = slot_count - lds_slots;
 
-   Temp scratch_offset = ctx.program->scratch_offset;
+   Operand scratch_offset;
+   if (!ctx.program->scratch_offsets.empty())
+      scratch_offset = Operand(ctx.program->scratch_offsets[ctx.resume_idx]);
    unsigned offset;
-   setup_vgpr_spill_reload(ctx, block, instructions, spill_slot, scratch_offset, &offset);
+   if (scratch_slots)
+      setup_vgpr_spill_reload(ctx, block, instructions, spill_slot + lds_slots, scratch_slots,
+                              &scratch_offset, &offset);
+
+   unsigned lds_offset = 0;
+   if (lds_slots)
+      lds_offset = setup_vgpr_spill_reload_lds(ctx, block, instructions, spill_slot);
 
    Definition def = reload->definitions[0];
 
    Builder bld(ctx.program, &instructions);
    if (def.size() > 1) {
-      Instruction* vec{create_instruction<Pseudo_instruction>(aco_opcode::p_create_vector,
-                                                              Format::PSEUDO, def.size(), 1)};
+      const unsigned workgroup_size = ctx.program->workgroup_size;
+      Instruction* vec{
+         create_instruction(aco_opcode::p_create_vector, Format::PSEUDO, def.size(), 1)};
       vec->definitions[0] = def;
-      for (unsigned i = 0; i < def.size(); i++, offset += 4) {
+      for (unsigned i = 0; i < def.size(); i++) {
          Temp tmp = bld.tmp(v1);
          vec->operands[i] = Operand(tmp);
-         if (ctx.program->gfx_level >= GFX9) {
+         if (i < lds_slots) {
+            bld.ds(aco_opcode::ds_read_addtid_b32, Definition(tmp), bld.m0(ctx.lds_m0_zero),
+                   lds_offset);
+            lds_offset += workgroup_size * 4;
+         } else if (ctx.program->gfx_level >= GFX9) {
             bld.scratch(aco_opcode::scratch_load_dword, Definition(tmp), Operand(v1),
                         ctx.scratch_rsrc, offset,
                         memory_sync_info(storage_vgpr_spill, semantic_private));
+            offset += 4;
          } else {
             Instruction* instr =
                bld.mubuf(aco_opcode::buffer_load_dword, Definition(tmp), ctx.scratch_rsrc,
-                         Operand(v1), scratch_offset, offset, false, true);
+                         Operand(v1), scratch_offset, offset, false);
             instr->mubuf().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+            instr->mubuf().cache.value = ac_swizzled;
+            offset += 4;
          }
       }
       bld.insert(vec);
+   } else if (lds_slots) {
+      bld.ds(aco_opcode::ds_read_addtid_b32, def, bld.m0(ctx.lds_m0_zero), lds_offset);
    } else if (ctx.program->gfx_level >= GFX9) {
       bld.scratch(aco_opcode::scratch_load_dword, def, Operand(v1), ctx.scratch_rsrc, offset,
                   memory_sync_info(storage_vgpr_spill, semantic_private));
    } else {
       Instruction* instr = bld.mubuf(aco_opcode::buffer_load_dword, def, ctx.scratch_rsrc,
-                                     Operand(v1), scratch_offset, offset, false, true);
+                                     Operand(v1), scratch_offset, offset, false);
       instr->mubuf().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+      instr->mubuf().cache.value = ac_swizzled;
    }
 }
 
@@ -1740,8 +1609,8 @@ end_unused_spill_vgprs(spill_ctx& ctx, Block& block, std::vector<Temp>& vgpr_spi
    if (temps.empty() || block.linear_preds.empty())
       return;
 
-   aco_ptr<Instruction> destr{create_instruction<Pseudo_instruction>(
-      aco_opcode::p_end_linear_vgpr, Format::PSEUDO, temps.size(), 0)};
+   aco_ptr<Instruction> destr{
+      create_instruction(aco_opcode::p_end_linear_vgpr, Format::PSEUDO, temps.size(), 0)};
    for (unsigned i = 0; i < temps.size(); i++)
       destr->operands[i] = Operand(temps[i]);
 
@@ -1801,6 +1670,22 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
    unsigned last_top_level_block_idx = 0;
    for (Block& block : ctx.program->blocks) {
 
+      if (ctx.scratch_rsrc_block < ctx.program->blocks.size() &&
+          !(ctx.program->blocks[ctx.scratch_rsrc_block].kind & block_kind_top_level))
+         ctx.scratch_rsrc = Temp();
+
+      if (block.kind & block_kind_loop_header) {
+         for (unsigned index = block.index;
+              index < ctx.program->blocks.size() &&
+              ctx.program->blocks[index].loop_nest_depth >= block.loop_nest_depth;
+              ++index) {
+            if (ctx.program->blocks[index].kind & block_kind_contains_call) {
+               ctx.scratch_rsrc = Temp();
+               break;
+            }
+         }
+      }
+
       if (block.kind & block_kind_top_level) {
          last_top_level_block_idx = block.index;
 
@@ -1810,6 +1695,8 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
           * we cannot reuse the current scratch_rsrc temp because its definition is unreachable */
          if (block.linear_preds.empty())
             ctx.scratch_rsrc = Temp();
+         if (block.kind & block_kind_resume)
+            ++ctx.resume_idx;
       }
 
       std::vector<aco_ptr<Instruction>>::iterator it;
@@ -1818,13 +1705,17 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
       Builder bld(ctx.program, &instructions);
       for (it = block.instructions.begin(); it != block.instructions.end(); ++it) {
 
+         /* Recreate the scratch_rsrc after calls, since we don't spill it. */
+         if ((*it)->isCall())
+            ctx.scratch_rsrc = Temp();
+
          if ((*it)->opcode == aco_opcode::p_spill) {
             uint32_t spill_id = (*it)->operands[1].constantValue();
 
             if (!ctx.is_reloaded[spill_id]) {
                /* never reloaded, so don't spill */
             } else if (!is_assigned[spill_id]) {
-               unreachable("No spill slot assigned for spill id");
+               UNREACHABLE("No spill slot assigned for spill id");
             } else if (ctx.interferences[spill_id].first.type() == RegType::vgpr) {
                spill_vgpr(ctx, block, instructions, *it, slots);
             } else {
@@ -1834,10 +1725,10 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
 
                /* check if the linear vgpr already exists */
                if (vgpr_spill_temps[spill_slot / ctx.wave_size] == Temp()) {
-                  Temp linear_vgpr = ctx.program->allocateTmp(v1.as_linear());
+                  Temp linear_vgpr = ctx.program->allocateTmp(lv1);
                   vgpr_spill_temps[spill_slot / ctx.wave_size] = linear_vgpr;
-                  aco_ptr<Pseudo_instruction> create{create_instruction<Pseudo_instruction>(
-                     aco_opcode::p_start_linear_vgpr, Format::PSEUDO, 0, 1)};
+                  aco_ptr<Instruction> create{
+                     create_instruction(aco_opcode::p_start_linear_vgpr, Format::PSEUDO, 0, 1)};
                   create->definitions[0] = Definition(linear_vgpr);
                   /* find the right place to insert this definition */
                   if (last_top_level_block_idx == block.index) {
@@ -1859,8 +1750,7 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
                }
 
                /* spill sgpr: just add the vgpr temp to operands */
-               Pseudo_instruction* spill =
-                  create_instruction<Pseudo_instruction>(aco_opcode::p_spill, Format::PSEUDO, 3, 0);
+               Instruction* spill = create_instruction(aco_opcode::p_spill, Format::PSEUDO, 3, 0);
                spill->operands[0] = Operand(vgpr_spill_temps[spill_slot / ctx.wave_size]);
                spill->operands[1] = Operand::c32(spill_slot % ctx.wave_size);
                spill->operands[2] = (*it)->operands[0];
@@ -1872,7 +1762,7 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
             assert(ctx.is_reloaded[spill_id]);
 
             if (!is_assigned[spill_id]) {
-               unreachable("No spill slot assigned for spill id");
+               UNREACHABLE("No spill slot assigned for spill id");
             } else if (ctx.interferences[spill_id].first.type() == RegType::vgpr) {
                reload_vgpr(ctx, block, instructions, *it, slots);
             } else {
@@ -1880,10 +1770,10 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
 
                /* check if the linear vgpr already exists */
                if (vgpr_spill_temps[spill_slot / ctx.wave_size] == Temp()) {
-                  Temp linear_vgpr = ctx.program->allocateTmp(v1.as_linear());
+                  Temp linear_vgpr = ctx.program->allocateTmp(lv1);
                   vgpr_spill_temps[spill_slot / ctx.wave_size] = linear_vgpr;
-                  aco_ptr<Pseudo_instruction> create{create_instruction<Pseudo_instruction>(
-                     aco_opcode::p_start_linear_vgpr, Format::PSEUDO, 0, 1)};
+                  aco_ptr<Instruction> create{
+                     create_instruction(aco_opcode::p_start_linear_vgpr, Format::PSEUDO, 0, 1)};
                   create->definitions[0] = Definition(linear_vgpr);
                   /* find the right place to insert this definition */
                   if (last_top_level_block_idx == block.index) {
@@ -1905,8 +1795,7 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
                }
 
                /* reload sgpr: just add the vgpr temp to operands */
-               Pseudo_instruction* reload = create_instruction<Pseudo_instruction>(
-                  aco_opcode::p_reload, Format::PSEUDO, 2, 1);
+               Instruction* reload = create_instruction(aco_opcode::p_reload, Format::PSEUDO, 2, 1);
                reload->operands[0] = Operand(vgpr_spill_temps[spill_slot / ctx.wave_size]);
                reload->operands[1] = Operand::c32(spill_slot % ctx.wave_size);
                reload->definitions[0] = (*it)->definitions[0];
@@ -1919,57 +1808,142 @@ assign_spill_slots(spill_ctx& ctx, unsigned spills_to_vgpr)
       block.instructions = std::move(instructions);
    }
 
-   /* update required scratch memory */
-   ctx.program->config->scratch_bytes_per_wave += ctx.vgpr_spill_slots * 4 * ctx.program->wave_size;
+   /* update required scratch/LDS memory */
+   unsigned lds_slots_used = MIN2(ctx.max_lds_spill_slots, ctx.vgpr_spill_slots);
+   unsigned lds_bytes_used = lds_slots_used * 4 * ctx.program->workgroup_size;
+   if (lds_bytes_used)
+      ctx.program->config->lds_size = align(ctx.program->config->lds_size, 4) + lds_bytes_used;
+
+   unsigned scratch_slots_used = ctx.vgpr_spill_slots - lds_slots_used;
+   ctx.program->config->scratch_bytes_per_wave += scratch_slots_used * 4 * ctx.program->wave_size;
 }
 
 } /* end namespace */
 
 void
-spill(Program* program, live& live_vars)
+spill(Program* program)
 {
    program->config->spilled_vgprs = 0;
    program->config->spilled_sgprs = 0;
 
    program->progress = CompilationProgress::after_spilling;
 
+   const RegisterDemand limit = get_addr_regs_from_waves(program, program->min_waves);
+   if (program->is_callee) {
+      RegisterDemand callee_limit = program->callee_abi.numClobbered(limit);
+
+      auto return_it = std::find_if(
+         program->blocks.back().instructions.rbegin(), program->blocks.back().instructions.rend(),
+         [](const auto& instruction) { return instruction->opcode == aco_opcode::p_return; });
+
+      if (limit.sgpr > callee_limit.sgpr && return_it != program->blocks.back().instructions.rend()) {
+         aco_ptr<Instruction>& old_startpgm = program->blocks.front().instructions.front();
+         Instruction* new_startpgm = create_instruction(aco_opcode::p_startpgm, Format::PSEUDO, 0,
+                                                        old_startpgm->definitions.size() + 1);
+         for (unsigned i = 0; i < old_startpgm->definitions.size(); ++i)
+            new_startpgm->definitions[i] = old_startpgm->definitions[i];
+
+         unsigned abi_sgpr_spills = limit.sgpr - callee_limit.sgpr;
+         Temp abi_sgpr_spill_space =
+            program->allocateTmp(lv1.resize(DIV_ROUND_UP(abi_sgpr_spills, program->wave_size) * 4));
+
+         new_startpgm->definitions.back() = Definition(abi_sgpr_spill_space);
+         old_startpgm = aco_ptr<Instruction>(new_startpgm);
+
+         for (auto& block : program->blocks) {
+            auto reload = std::find_if(block.instructions.rbegin(), block.instructions.rend(),
+                                       [](const auto& instr)
+                                       {
+                                          return instr->opcode == aco_opcode::p_return ||
+                                                 instr->opcode == aco_opcode::p_reload_preserved ||
+                                                 instr->opcode == aco_opcode::p_logical_end;
+                                       });
+            if (reload == block.instructions.rend())
+               continue;
+            /* p_reload_preserved is always inserted just before p_logical_end - if we hit
+             * p_logical_end, check the previous instruction
+             */
+            if ((*reload)->opcode == aco_opcode::p_logical_end)
+               ++reload;
+            if ((*reload)->opcode != aco_opcode::p_return &&
+                (*reload)->opcode != aco_opcode::p_reload_preserved)
+               continue;
+            (*reload)->operands[0] = Operand(abi_sgpr_spill_space);
+         }
+
+         /* TODO: update live var analysis in-place */
+         live_var_analysis(program);
+       }
+   }
+
    /* no spilling when register pressure is low enough */
    if (program->num_waves > 0)
       return;
 
    /* lower to CSSA before spilling to ensure correctness w.r.t. phis */
-   lower_to_cssa(program, live_vars);
+   lower_to_cssa(program);
 
    /* calculate target register demand */
    const RegisterDemand demand = program->max_reg_demand; /* current max */
-   const uint16_t sgpr_limit = get_addr_sgpr_from_waves(program, program->min_waves);
-   const uint16_t vgpr_limit = get_addr_vgpr_from_waves(program, program->min_waves);
    uint16_t extra_vgprs = 0;
    uint16_t extra_sgprs = 0;
 
-   /* calculate extra VGPRs required for spilling SGPRs */
-   if (demand.sgpr > sgpr_limit) {
-      unsigned sgpr_spills = demand.sgpr - sgpr_limit;
-      extra_vgprs = DIV_ROUND_UP(sgpr_spills * 2, program->wave_size) + 1;
+   uint32_t max_lds_spill_slots = 0;
+   /* Only use LDS for VGPR spilling if we can use addtid access, to avoid having a VGPR addr.
+    * Limit to single wave workgroups, to avoid needing the wave_id for the offset.
+    * If we have a scratch stack pointer, don't use LDS at all.
+    */
+   if ((program->stage == compute_cs || program->stage == raytracing_cs) &&
+       program->workgroup_size <= program->wave_size && !program->stack_ptr.id() &&
+       program->gfx_level >= GFX9) {
+      int used_lds = program->config->lds_size;
+
+      unsigned allocated_vgprs = ALIGN_NPOT(limit.vgpr, program->dev.vgpr_alloc_granule);
+      unsigned num_waves = program->dev.physical_vgprs / allocated_vgprs;
+      num_waves = MIN2(num_waves, program->dev.max_waves_per_simd);
+      assert(num_waves >= 1);
+
+      int max_lds = ROUND_DOWN_TO(program->dev.lds_limit / (num_waves * program->dev.simd_per_cu),
+                                  ac_shader_get_lds_alloc_granularity(program->gfx_level));
+
+      /* Limit LDS spilling to not reduce occupancy further.
+       * Note that in theory, this can still limit occupancy of other shaders running
+       * on the CU at the same time, but that's unlikely and impossible to know at this point.
+       */
+      max_lds_spill_slots = MAX2(max_lds - used_lds, 0) / (program->workgroup_size * 4);
    }
+
+   /* calculate extra VGPRs required for spilling SGPRs */
+   unsigned sgpr_spills = demand.sgpr - std::min((uint16_t)demand.sgpr, (uint16_t)limit.sgpr);
+   sgpr_spills += program->max_call_spills.sgpr;
+
+   if (sgpr_spills)
+      extra_vgprs = DIV_ROUND_UP(sgpr_spills * 2, program->wave_size) + 1;
    /* add extra SGPRs required for spilling VGPRs */
-   if (demand.vgpr + extra_vgprs > vgpr_limit) {
+   if (demand.vgpr + extra_vgprs > limit.vgpr || program->max_call_spills.vgpr) {
       if (program->gfx_level >= GFX9)
-         extra_sgprs = 1; /* SADDR */
+         extra_sgprs =
+            program->stack_ptr.id() ? 2 : 1; /* SADDR + scc for stack pointer additions */
       else
          extra_sgprs = 5; /* scratch_resource (s4) + scratch_offset (s1) */
-      if (demand.sgpr + extra_sgprs > sgpr_limit) {
+
+      if (max_lds_spill_slots)
+         extra_sgprs += 1; /* addtid m0 */
+
+      if (demand.sgpr + extra_sgprs > limit.sgpr || program->max_call_spills.sgpr) {
          /* re-calculate in case something has changed */
-         unsigned sgpr_spills = demand.sgpr + extra_sgprs - sgpr_limit;
+         sgpr_spills = program->max_call_spills.sgpr;
+         if (demand.sgpr + extra_sgprs > limit.sgpr)
+            sgpr_spills += demand.sgpr + extra_sgprs - limit.sgpr;
          extra_vgprs = DIV_ROUND_UP(sgpr_spills * 2, program->wave_size) + 1;
       }
    }
    /* the spiller has to target the following register demand */
-   const RegisterDemand target(vgpr_limit - extra_vgprs, sgpr_limit - extra_sgprs);
+   const RegisterDemand target(limit.vgpr - extra_vgprs, limit.sgpr - extra_sgprs);
 
    /* initialize ctx */
-   spill_ctx ctx(target, program, live_vars.register_demand);
-   compute_global_next_uses(ctx);
+   spill_ctx ctx(target, program, extra_vgprs, max_lds_spill_slots);
+   gather_ssa_use_info(ctx);
    get_rematerialize_info(ctx);
 
    /* create spills and reloads */
@@ -1980,7 +1954,7 @@ spill(Program* program, live& live_vars)
    assign_spill_slots(ctx, extra_vgprs);
 
    /* update live variable information */
-   live_vars = live_var_analysis(program);
+   live_var_analysis(program);
 
    assert(program->num_waves > 0);
 }

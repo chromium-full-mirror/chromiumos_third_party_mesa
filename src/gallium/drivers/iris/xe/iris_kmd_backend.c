@@ -24,7 +24,9 @@
 
 #include <sys/mman.h>
 
+#include "common/intel_debug_identifier.h"
 #include "common/intel_gem.h"
+#include "common/xe/intel_gem.h"
 #include "dev/intel_debug.h"
 #include "iris/iris_bufmgr.h"
 #include "iris/iris_batch.h"
@@ -38,11 +40,13 @@ static uint32_t
 xe_gem_create(struct iris_bufmgr *bufmgr,
               const struct intel_memory_class_instance **regions,
               uint16_t regions_count, uint64_t size,
-              enum iris_heap heap_flags, unsigned alloc_flags)
+              enum iris_heap heap_flags, enum bo_alloc_flags alloc_flags)
 {
-   /* Xe still don't have support for protected content */
-   if (alloc_flags & BO_ALLOC_PROTECTED)
-      return -EINVAL;
+   struct drm_xe_ext_set_property pxp_ext = {
+      .base.name = DRM_XE_GEM_CREATE_EXTENSION_SET_PROPERTY,
+      .property = DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE,
+      .value = DRM_XE_PXP_TYPE_HWDRM,
+   };
 
    uint32_t vm_id = iris_bufmgr_get_global_vm_id(bufmgr);
    vm_id = alloc_flags & BO_ALLOC_SHARED ? 0 : vm_id;
@@ -51,23 +55,37 @@ xe_gem_create(struct iris_bufmgr *bufmgr,
    /* TODO: we might need to consider scanout for shared buffers too as we
     * do not know what the process this is shared with will do with it
     */
-   if (alloc_flags & BO_ALLOC_SCANOUT)
+   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
+   if (alloc_flags & BO_ALLOC_SCANOUT) {
       flags |= DRM_XE_GEM_CREATE_FLAG_SCANOUT;
-   if (!intel_vram_all_mappable(iris_bufmgr_get_device_info(bufmgr)) &&
-       heap_flags == IRIS_HEAP_DEVICE_LOCAL_PREFERRED)
+      /* Xe2+ discrete platforms (BMG) requires continuously allocated
+       * physical memory for CCS compressed images to display. Xe KMD will do
+       * this when it gets scanout flag and a size of multiplies of 64KB.
+       * The alignment of the size is not per-plane, so we do it in the
+       * drivers instead of ISL.
+       */
+      if (devinfo->has_local_mem && (alloc_flags & BO_ALLOC_COMPRESSED))
+         size = align64(size, 64 * 1024);
+   }
+   if (!intel_vram_all_mappable(devinfo) &&
+       (heap_flags == IRIS_HEAP_DEVICE_LOCAL_PREFERRED ||
+        heap_flags == IRIS_HEAP_DEVICE_LOCAL_CPU_VISIBLE_SMALL_BAR))
       flags |= DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM;
+
+   if (iris_heap_is_compressed(heap_flags) == false &&
+       iris_bufmgr_get_device_info(bufmgr)->xe2_has_no_compression_hint)
+      flags |= DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION;
 
    struct drm_xe_gem_create gem_create = {
      .vm_id = vm_id,
-     .size = align64(size, iris_bufmgr_get_device_info(bufmgr)->mem_alignment),
+     .size = align64(size, devinfo->mem_alignment),
      .flags = flags,
    };
    for (uint16_t i = 0; i < regions_count; i++)
       gem_create.placement |= BITFIELD_BIT(regions[i]->instance);
 
-   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
    const struct intel_device_info_pat_entry *pat_entry;
-   pat_entry = iris_heap_to_pat_entry(devinfo, heap_flags);
+   pat_entry = iris_heap_to_pat_entry(devinfo, heap_flags, alloc_flags & BO_ALLOC_SCANOUT);
    switch (pat_entry->mmap) {
    case INTEL_DEVICE_INFO_MMAP_MODE_WC:
       gem_create.cpu_caching = DRM_XE_GEM_CPU_CACHING_WC;
@@ -75,10 +93,13 @@ xe_gem_create(struct iris_bufmgr *bufmgr,
    case INTEL_DEVICE_INFO_MMAP_MODE_WB:
       gem_create.cpu_caching = DRM_XE_GEM_CPU_CACHING_WB;
       break;
-   default:
-      unreachable("missing");
+   case INTEL_DEVICE_INFO_MMAP_MODE_INVALID:
       gem_create.cpu_caching = DRM_XE_GEM_CPU_CACHING_WC;
+      break;
    }
+
+   if (alloc_flags & BO_ALLOC_PROTECTED)
+      gem_create.extensions = (uintptr_t)&pxp_ext;
 
    if (intel_ioctl(iris_bufmgr_get_fd(bufmgr), DRM_IOCTL_XE_GEM_CREATE,
                    &gem_create))
@@ -93,6 +114,11 @@ xe_gem_mmap(struct iris_bufmgr *bufmgr, struct iris_bo *bo)
    struct drm_xe_gem_mmap_offset args = {
       .handle = bo->gem_handle,
    };
+   UNUSED const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
+
+   assert(iris_heap_to_pat_entry(devinfo, bo->real.heap, bo->real.scanout)->mmap !=
+          INTEL_DEVICE_INFO_MMAP_MODE_INVALID);
+
    if (intel_ioctl(iris_bufmgr_get_fd(bufmgr), DRM_IOCTL_XE_GEM_MMAP_OFFSET, &args))
       return NULL;
 
@@ -102,29 +128,23 @@ xe_gem_mmap(struct iris_bufmgr *bufmgr, struct iris_bo *bo)
 }
 
 static inline int
-xe_gem_vm_bind_op(struct iris_bo *bo, uint32_t op)
+xe_gem_vm_bind_op(struct iris_bo *bo, uint32_t op, enum bo_alloc_flags iris_flags)
 {
-   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bo->bufmgr);
+   struct iris_bufmgr *bufmgr = bo->bufmgr;
+   struct intel_bind_timeline *bind_timeline = iris_bufmgr_get_bind_timeline(bufmgr);
+   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
    uint32_t handle = op == DRM_XE_VM_BIND_OP_UNMAP ? 0 : bo->gem_handle;
    struct drm_xe_sync xe_sync = {
-      .type = DRM_XE_SYNC_TYPE_SYNCOBJ,
+      .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
       .flags = DRM_XE_SYNC_FLAG_SIGNAL,
-   };
-   struct drm_syncobj_create syncobj_create = {};
-   struct drm_syncobj_destroy syncobj_destroy = {};
-   struct drm_syncobj_wait syncobj_wait = {
-      .timeout_nsec = INT64_MAX,
-      .count_handles = 1,
+      .addr = 0, /* init union to 0 before setting .handle */
    };
    uint64_t range, obj_offset = 0;
+   uint32_t flags = 0;
    int ret, fd;
 
-   fd = iris_bufmgr_get_fd(bo->bufmgr);
-   ret = intel_ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &syncobj_create);
-   if (ret)
-      return ret;
-
-   xe_sync.handle = syncobj_create.handle;
+   fd = iris_bufmgr_get_fd(bufmgr);
+   xe_sync.handle = intel_bind_timeline_get_syncobj(bind_timeline);
 
    if (iris_bo_is_imported(bo))
       range = bo->size;
@@ -138,8 +158,13 @@ xe_gem_vm_bind_op(struct iris_bo *bo, uint32_t op)
          op = DRM_XE_VM_BIND_OP_MAP_USERPTR;
    }
 
+   if (bo->real.capture)
+      flags |= DRM_XE_VM_BIND_FLAG_DUMPABLE;
+   if (iris_flags & BO_ALLOC_PROTECTED)
+      flags |= DRM_XE_VM_BIND_FLAG_CHECK_PXP;
+
    struct drm_xe_vm_bind args = {
-      .vm_id = iris_bufmgr_get_global_vm_id(bo->bufmgr),
+      .vm_id = iris_bufmgr_get_global_vm_id(bufmgr),
       .num_syncs = 1,
       .syncs = (uintptr_t)&xe_sync,
       .num_binds = 1,
@@ -148,32 +173,30 @@ xe_gem_vm_bind_op(struct iris_bo *bo, uint32_t op)
       .bind.range = range,
       .bind.addr = intel_48b_address(bo->address),
       .bind.op = op,
-      .bind.pat_index = iris_heap_to_pat_entry(devinfo, bo->real.heap)->index,
+      .bind.pat_index = iris_heap_to_pat_entry(devinfo, bo->real.heap, bo->real.scanout)->index,
+      .bind.flags = flags,
    };
-   ret = intel_ioctl(fd, DRM_IOCTL_XE_VM_BIND, &args);
-   if (ret == 0) {
-      syncobj_wait.handles = (uintptr_t)&xe_sync.handle;
-      ret = intel_ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &syncobj_wait);
-   } else {
-      DBG("vm_bind_op: DRM_IOCTL_XE_VM_BIND failed(%i)", ret);
-   }
 
-   syncobj_destroy.handle = xe_sync.handle;
-   intel_ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &syncobj_destroy);
+   xe_sync.timeline_value = intel_bind_timeline_bind_begin(bind_timeline);
+   ret = intel_ioctl(fd, DRM_IOCTL_XE_VM_BIND, &args);
+   intel_bind_timeline_bind_end(bind_timeline);
+
+   if (ret)
+      DBG("vm_bind_op: DRM_IOCTL_XE_VM_BIND failed(%i)", ret);
 
    return ret;
 }
 
 static bool
-xe_gem_vm_bind(struct iris_bo *bo)
+xe_gem_vm_bind(struct iris_bo *bo, enum bo_alloc_flags flags)
 {
-   return xe_gem_vm_bind_op(bo, DRM_XE_VM_BIND_OP_MAP) == 0;
+   return xe_gem_vm_bind_op(bo, DRM_XE_VM_BIND_OP_MAP, flags) == 0;
 }
 
 static bool
 xe_gem_vm_unbind(struct iris_bo *bo)
 {
-   return xe_gem_vm_bind_op(bo, DRM_XE_VM_BIND_OP_UNMAP) == 0;
+   return xe_gem_vm_bind_op(bo, DRM_XE_VM_BIND_OP_UNMAP, 0) == 0;
 }
 
 static bool
@@ -335,11 +358,12 @@ static int
 xe_batch_submit(struct iris_batch *batch)
 {
    struct iris_bufmgr *bufmgr = batch->screen->bufmgr;
+   struct intel_bind_timeline *bind_timeline = iris_bufmgr_get_bind_timeline(bufmgr);
    simple_mtx_t *bo_deps_lock = iris_bufmgr_get_bo_deps_lock(bufmgr);
    struct iris_implicit_sync implicit_sync = {};
    struct drm_xe_sync *syncs = NULL;
    unsigned long sync_len;
-   int ret;
+   int ret, i;
 
    iris_bo_unmap(batch->bo);
 
@@ -359,27 +383,26 @@ xe_batch_submit(struct iris_batch *batch)
    if (ret)
       goto error_implicit_sync_import;
 
-   sync_len = iris_batch_num_fences(batch);
-   if (sync_len) {
-      unsigned long i = 0;
-
-      syncs = calloc(sync_len, sizeof(*syncs));
-      if (!syncs) {
-         ret = -ENOMEM;
-         goto error_no_sync_mem;
-      }
-
-      util_dynarray_foreach(&batch->exec_fences, struct iris_batch_fence,
-                            fence) {
-
-         if (fence->flags & IRIS_BATCH_FENCE_SIGNAL)
-            syncs[i].flags = DRM_XE_SYNC_FLAG_SIGNAL;
-
-         syncs[i].handle = fence->handle;
-         syncs[i].type = DRM_XE_SYNC_TYPE_SYNCOBJ;
-         i++;
-      }
+   sync_len = iris_batch_num_fences(batch) + 1 /* vm bind sync */;
+   syncs = calloc(sync_len, sizeof(*syncs));
+   if (!syncs) {
+      ret = -ENOMEM;
+      goto error_no_sync_mem;
    }
+
+   i = 0;
+   util_dynarray_foreach(&batch->exec_fences, struct iris_batch_fence, fence) {
+      if (fence->flags & IRIS_BATCH_FENCE_SIGNAL)
+         syncs[i].flags = DRM_XE_SYNC_FLAG_SIGNAL;
+
+      syncs[i].handle = fence->handle;
+      syncs[i].type = DRM_XE_SYNC_TYPE_SYNCOBJ;
+      i++;
+   }
+
+   syncs[i].handle = intel_bind_timeline_get_syncobj(bind_timeline);
+   syncs[i].type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ;
+   syncs[i].timeline_value = intel_bind_timeline_get_last_point(bind_timeline);
 
    if ((INTEL_DEBUG(DEBUG_BATCH) &&
         intel_debug_batch_in_range(batch->ice->frame)) ||
@@ -395,9 +418,9 @@ xe_batch_submit(struct iris_batch *batch)
       .syncs = (uintptr_t)syncs,
       .num_syncs = sync_len,
    };
-   if (!batch->screen->devinfo->no_hw)
-       ret = intel_ioctl(iris_bufmgr_get_fd(bufmgr), DRM_IOCTL_XE_EXEC, &exec);
 
+   ret = xe_gem_exec_ioctl(iris_bufmgr_get_fd(bufmgr), batch->screen->devinfo,
+                           &exec);
    if (ret) {
       ret = -errno;
       goto error_exec;

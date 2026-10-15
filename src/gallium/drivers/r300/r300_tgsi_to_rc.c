@@ -1,24 +1,7 @@
 /*
  * Copyright 2009 Nicolai Hähnle <nhaehnle@gmail.com>
- *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * on the rights to use, copy, modify, merge, publish, distribute, sub
- * license, and/or sell copies of the Software, and to permit persons to whom
- * the Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice (including the next
- * paragraph) shall be included in all copies or substantial portions of the
- * Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL
- * THE COPYRIGHT HOLDER(S) AND/OR THEIR SUPPLIERS BE LIABLE FOR ANY CLAIM,
- * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
- * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
- * USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ * SPDX-License-Identifier: MIT
+ */
 
 #include <stdio.h>
 #include "r300_tgsi_to_rc.h"
@@ -62,9 +45,7 @@ static unsigned translate_opcode(unsigned opcode)
         case TGSI_OPCODE_DDY: return RC_OPCODE_DDY;
         case TGSI_OPCODE_KILL: return RC_OPCODE_KILP;
         case TGSI_OPCODE_SEQ: return RC_OPCODE_SEQ;
-        case TGSI_OPCODE_SGT: return RC_OPCODE_SGT;
         case TGSI_OPCODE_SIN: return RC_OPCODE_SIN;
-        case TGSI_OPCODE_SLE: return RC_OPCODE_SLE;
         case TGSI_OPCODE_SNE: return RC_OPCODE_SNE;
         case TGSI_OPCODE_TEX: return RC_OPCODE_TEX;
         case TGSI_OPCODE_TXD: return RC_OPCODE_TXD;
@@ -160,8 +141,7 @@ static void transform_srcreg(
     dst->Negate = src->Register.Negate ? RC_MASK_XYZW : 0;
 }
 
-static void transform_texture(struct rc_instruction * dst, struct tgsi_instruction_texture src,
-                              uint32_t *shadowSamplers)
+static void transform_texture(struct rc_instruction * dst, struct tgsi_instruction_texture src)
 {
     switch(src.Texture) {
         case TGSI_TEXTURE_1D:
@@ -179,41 +159,14 @@ static void transform_texture(struct rc_instruction * dst, struct tgsi_instructi
         case TGSI_TEXTURE_RECT:
             dst->U.I.TexSrcTarget = RC_TEXTURE_RECT;
             break;
-        case TGSI_TEXTURE_SHADOW1D:
-            dst->U.I.TexSrcTarget = RC_TEXTURE_1D;
-            dst->U.I.TexShadow = 1;
-            *shadowSamplers |= 1U << dst->U.I.TexSrcUnit;
-            break;
-        case TGSI_TEXTURE_SHADOW2D:
-            dst->U.I.TexSrcTarget = RC_TEXTURE_2D;
-            dst->U.I.TexShadow = 1;
-            *shadowSamplers |= 1U << dst->U.I.TexSrcUnit;
-            break;
-        case TGSI_TEXTURE_SHADOWRECT:
-            dst->U.I.TexSrcTarget = RC_TEXTURE_RECT;
-            dst->U.I.TexShadow = 1;
-            *shadowSamplers |= 1U << dst->U.I.TexSrcUnit;
-            break;
         case TGSI_TEXTURE_1D_ARRAY:
             dst->U.I.TexSrcTarget = RC_TEXTURE_1D_ARRAY;
             break;
         case TGSI_TEXTURE_2D_ARRAY:
             dst->U.I.TexSrcTarget = RC_TEXTURE_2D_ARRAY;
             break;
-        case TGSI_TEXTURE_SHADOW1D_ARRAY:
-            dst->U.I.TexSrcTarget = RC_TEXTURE_1D_ARRAY;
-            dst->U.I.TexShadow = 1;
-            *shadowSamplers |= 1U << dst->U.I.TexSrcUnit;
-            break;
-        case TGSI_TEXTURE_SHADOW2D_ARRAY:
-            dst->U.I.TexSrcTarget = RC_TEXTURE_2D_ARRAY;
-            dst->U.I.TexShadow = 1;
-            *shadowSamplers |= 1U << dst->U.I.TexSrcUnit;
-            break;
-        case TGSI_TEXTURE_SHADOWCUBE:
-            dst->U.I.TexSrcTarget = RC_TEXTURE_CUBE;
-            dst->U.I.TexShadow = 1;
-            *shadowSamplers |= 1U << dst->U.I.TexSrcUnit;
+        default:
+            UNREACHABLE("");
             break;
     }
     dst->U.I.TexSwizzle = RC_SWIZZLE_XYZW;
@@ -249,8 +202,7 @@ static void transform_instruction(struct tgsi_to_rc * ttr, struct tgsi_full_inst
 
     /* Texturing. */
     if (src->Instruction.Texture)
-        transform_texture(dst, src->Texture,
-                          &ttr->compiler->Program.ShadowSamplers);
+        transform_texture(dst, src->Texture);
 }
 
 static void handle_immediate(struct tgsi_to_rc * ttr,
@@ -260,7 +212,7 @@ static void handle_immediate(struct tgsi_to_rc * ttr,
     struct rc_constant constant;
 
     constant.Type = RC_CONSTANT_IMMEDIATE;
-    constant.Size = 4;
+    constant.UseMask = RC_MASK_XYZW;
     for (unsigned i = 0; i < 4; ++i)
         constant.u.Immediate[i] = imm->u[i].Float;
     rc_constants_add(&ttr->compiler->Program.Constants, &constant);
@@ -283,7 +235,7 @@ void r300_tgsi_to_rc(struct tgsi_to_rc * ttr,
         struct rc_constant constant;
         memset(&constant, 0, sizeof(constant));
         constant.Type = RC_CONSTANT_EXTERNAL;
-        constant.Size = 4;
+        constant.UseMask = RC_MASK_XYZW;
         constant.u.External = i;
         rc_constants_add(&ttr->compiler->Program.Constants, &constant);
     }

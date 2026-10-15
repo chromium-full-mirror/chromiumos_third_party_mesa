@@ -3,27 +3,30 @@
 
 # When changing this file, you need to bump the following
 # .gitlab-ci/image-tags.yml tags:
-# DEBIAN_X86_64_TEST_ANDROID_TAG
-# DEBIAN_X86_64_TEST_GL_TAG
-# DEBIAN_X86_64_TEST_VK_TAG
-# KERNEL_ROOTFS_TAG
+# DEBIAN_TEST_ANDROID_TAG
+# DEBIAN_TEST_GL_TAG
+# DEBIAN_TEST_VK_TAG
 
-set -ex -o pipefail
+set -ue -o pipefail
 
-DEQP_VERSION=vulkan-cts-1.3.7.0
+# shellcheck disable=SC2153
+deqp_api=${DEQP_API,,}
 
-git config --global user.email "mesa@example.com"
-git config --global user.name "Mesa CI"
-git clone \
-    https://github.com/KhronosGroup/VK-GL-CTS.git \
-    -b $DEQP_VERSION \
-    --depth 1 \
-    /VK-GL-CTS
-pushd /VK-GL-CTS
+section_start deqp-$deqp_api "Building dEQP $DEQP_API"
 
-mkdir -p /deqp
+set -x
 
-echo "dEQP base version $DEQP_VERSION" > /deqp/version-log
+# See `deqp_build_targets` below for which release is used to produce which
+# binary. Unless this comment has bitrotten:
+# - the commit from the main branch produces the deqp tools and `deqp-vk`,
+# - the VK release produces `deqp-vk`,
+# - the GL release produces `glcts`, and
+# - the GLES release produces `deqp-gles*` and `deqp-egl`
+
+DEQP_MAIN_COMMIT=634a3fc62d82c34de68c3b1add25e6b7f5777524
+DEQP_VK_VERSION=1.4.4.2
+DEQP_GL_VERSION=4.6.8.0
+DEQP_GLES_VERSION=3.2.14.0
 
 # Patches to VulkanCTS may come from commits in their repo (listed in
 # cts_commits_to_backport) or patch files stored in our repo (in the patch
@@ -31,76 +34,213 @@ echo "dEQP base version $DEQP_VERSION" > /deqp/version-log
 # Both list variables would have comments explaining the reasons behind the
 # patches.
 
-cts_commits_to_backport=(
-    # Take multiview into account for task shader inv. stats
-    22aa3f4c59f6e1d4daebd5a8c9c05bce6cd3b63b
-
-    # Remove illegal mesh shader query tests
-    2a87f7b25dc27188be0f0a003b2d7aef69d9002e
-
-    # Relax fragment shader invocations result verifications
-    0d8bf6a2715f95907e9cf86a86876ff1f26c66fe
-
-    # Fix several issues in dynamic rendering basic tests
-    c5453824b498c981c6ba42017d119f5de02a3e34
+# shellcheck disable=SC2034
+main_cts_commits_to_backport=(
+  # If you find yourself wanting to add something in here, consider whether
+  # bumping DEQP_MAIN_COMMIT is not a better solution :)
 )
 
-for commit in "${cts_commits_to_backport[@]}"
+# shellcheck disable=SC2034
+main_cts_patch_files=(
+)
+
+# shellcheck disable=SC2034
+vk_cts_commits_to_backport=(
+  # Add an option to print to logcat in Android executable builds
+  fc51668efdfd0dffa30b3eddee34aa26172969fb
+)
+
+# shellcheck disable=SC2034
+vk_cts_patch_files=(
+)
+
+# shellcheck disable=SC2034
+gl_cts_commits_to_backport=(
+)
+
+# shellcheck disable=SC2034
+gl_cts_patch_files=(
+  build-deqp-gl_Build-Don-t-build-Vulkan-utilities-for-GL-builds.patch
+)
+
+# shellcheck disable=SC2034
+# GLES builds also EGL
+gles_cts_commits_to_backport=(
+  # Fix EGL render tests for rgba16 and rgb16 unorm fixed point
+  b5ed8718f19492781f8e9be3eb9d3346e961efa9
+  # Fix glGetnUniform* error codes when bufSize < 0
+  34259553e0cc77061465ae0c4bcd4c4658a0fb4a
+)
+
+# shellcheck disable=SC2034
+gles_cts_patch_files=(
+  build-deqp-gl_Build-Don-t-build-Vulkan-utilities-for-GL-builds.patch
+)
+
+
+### Careful editing anything below this line
+
+
+git config --global user.email "mesa@example.com"
+git config --global user.name "Mesa CI"
+
+# shellcheck disable=SC2153
+case "${DEQP_API}" in
+  tools) DEQP_VERSION="$DEQP_MAIN_COMMIT";;
+  *-main) DEQP_VERSION="$DEQP_MAIN_COMMIT";;
+  VK) DEQP_VERSION="vulkan-cts-$DEQP_VK_VERSION";;
+  GL) DEQP_VERSION="opengl-cts-$DEQP_GL_VERSION";;
+  GLES) DEQP_VERSION="opengl-es-cts-$DEQP_GLES_VERSION";;
+  *) echo "Unexpected DEQP_API value: $DEQP_API"; exit 1;;
+esac
+
+mkdir -p /VK-GL-CTS
+pushd /VK-GL-CTS
+[ -e .git ] || {
+  git init
+  git remote add origin https://github.com/KhronosGroup/VK-GL-CTS.git
+}
+git fetch --depth 1 origin "$DEQP_VERSION"
+git checkout FETCH_HEAD
+DEQP_COMMIT=$(git rev-parse FETCH_HEAD)
+
+if [ "$DEQP_VERSION" = "$DEQP_MAIN_COMMIT" ]; then
+  for i in {5..1}; do
+    if merge_base=$(curl-with-retry -s https://api.github.com/repos/KhronosGroup/VK-GL-CTS/compare/main...$DEQP_MAIN_COMMIT | jq -e -r .merge_base_commit.sha); then
+      break
+    fi
+
+    if [ "$i" -eq 1 ]; then
+      echo "Final attempt to fetch merge base from GitHub failed. VK-GL-CTS GitHub API might be down or rate-limited."
+      exit 1
+    fi
+    sleep 10
+  done
+
+  if [[ "$merge_base" != "$DEQP_MAIN_COMMIT" ]]; then
+    echo "VK-GL-CTS commit $DEQP_MAIN_COMMIT is not a commit from the main branch."
+    exit 1
+  fi
+fi
+
+mkdir -p /deqp-$deqp_api
+
+if [ "$DEQP_VERSION" = "$DEQP_MAIN_COMMIT" ]; then
+  prefix="main"
+else
+  prefix="$deqp_api"
+fi
+
+cts_commits_to_backport="${prefix}_cts_commits_to_backport[@]"
+for commit in "${!cts_commits_to_backport}"
 do
   PATCH_URL="https://github.com/KhronosGroup/VK-GL-CTS/commit/$commit.patch"
-  echo "Apply patch to VK-GL-CTS from $PATCH_URL"
-  curl -L --retry 4 -f --retry-all-errors --retry-delay 60 $PATCH_URL | \
-    git am -
+  echo "Apply patch to ${DEQP_API} CTS from $PATCH_URL"
+  curl-with-retry $PATCH_URL | GIT_COMMITTER_DATE=$(LC_TIME=C date -d@0) git am -
 done
 
-cts_patch_files=(
-  # Android specific patches.
-  build-deqp_Allow-running-on-Android-from-the-command-line.patch
-  build-deqp_Android-prints-to-stdout-instead-of-logcat.patch
-)
-
-for patch in "${cts_patch_files[@]}"
+cts_patch_files="${prefix}_cts_patch_files[@]"
+for patch in "${!cts_patch_files}"
 do
-  echo "Apply patch to VK-GL-CTS from $patch"
-  git am < $OLDPWD/.gitlab-ci/container/patches/$patch
+  echo "Apply patch to ${DEQP_API} CTS from $patch"
+  GIT_COMMITTER_DATE=$(LC_TIME=C date -d@0) git am < $OLDPWD/.gitlab-ci/container/patches/$patch
 done
 
-echo "The following local patches are applied on top:" >> /deqp/version-log
-git log --reverse --oneline $DEQP_VERSION.. --format=%s | sed 's/^/- /' >> /deqp/version-log
+{
+  if [ "$DEQP_VERSION" = "$DEQP_MAIN_COMMIT" ]; then
+    commit_desc=$(git show --no-patch --format='commit %h on %ci' --abbrev=10 "$DEQP_COMMIT")
+    echo "dEQP $DEQP_API at $commit_desc"
+  else
+    echo "dEQP $DEQP_API version $DEQP_VERSION"
+  fi
+  if [ "$(git rev-parse HEAD)" != "$DEQP_COMMIT" ]; then
+    echo "The following local patches are applied on top:"
+    git log --reverse --oneline "$DEQP_COMMIT".. --format='- %s'
+  fi
+} > /deqp-$deqp_api/deqp-$deqp_api-version
 
 # --insecure is due to SSL cert failures hitting sourceforge for zlib and
 # libpng (sigh).  The archives get their checksums checked anyway, and git
 # always goes through ssh or https.
 python3 external/fetch_sources.py --insecure
 
-# Save the testlog stylesheets:
-cp doc/testlog-stylesheet/testlog.{css,xsl} /deqp
+case "${DEQP_API}" in
+  VK-main)
+    # Video tests rely on external files
+    python3 external/fetch_video_decode_samples.py
+    python3 external/fetch_video_encode_samples.py
+    ;;
+esac
+
+if [[ "$DEQP_API" = tools ]]; then
+  # Save the testlog stylesheets:
+  cp doc/testlog-stylesheet/testlog.{css,xsl} /deqp-$deqp_api
+fi
+
 popd
 
-pushd /deqp
+deqp_build_targets=()
+case "${DEQP_API}" in
+  VK|VK-main)
+    deqp_build_targets+=(deqp-vk)
+    ;;
+  GL)
+    deqp_build_targets+=(glcts)
+    ;;
+  GLES)
+    deqp_build_targets+=(deqp-gles{2,3,31})
+    deqp_build_targets+=(glcts)  # needed for gles*-khr tests
+    # deqp-egl also comes from this build, but it is handled separately below.
+    ;;
+  tools)
+    deqp_build_targets+=(testlog-to-xml)
+    deqp_build_targets+=(testlog-to-csv)
+    deqp_build_targets+=(testlog-to-junit)
+    ;;
+esac
 
-if [ "${DEQP_TARGET}" != 'android' ]; then
+OLD_IFS="$IFS"
+IFS=";"
+CMAKE_SBT="${deqp_build_targets[*]}"
+IFS="$OLD_IFS"
+
+pushd /deqp-$deqp_api
+
+if [ "${DEQP_API}" = 'GLES' ]; then
+  if [ "${DEQP_TARGET}" = 'android' ]; then
+    cmake -S /VK-GL-CTS -B . -G Ninja \
+        -DDEQP_TARGET=android \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSELECTED_BUILD_TARGETS="deqp-egl" \
+        ${EXTRA_CMAKE_ARGS:-}
+    ninja modules/egl/deqp-egl
+    mv modules/egl/deqp-egl{,-android}
+  else
     # When including EGL/X11 testing, do that build first and save off its
     # deqp-egl binary.
     cmake -S /VK-GL-CTS -B . -G Ninja \
         -DDEQP_TARGET=x11_egl_glx \
         -DCMAKE_BUILD_TYPE=Release \
-        $EXTRA_CMAKE_ARGS
+        -DSELECTED_BUILD_TARGETS="deqp-egl" \
+        ${EXTRA_CMAKE_ARGS:-}
     ninja modules/egl/deqp-egl
-    mv /deqp/modules/egl/deqp-egl /deqp/modules/egl/deqp-egl-x11
+    mv modules/egl/deqp-egl{,-x11}
 
     cmake -S /VK-GL-CTS -B . -G Ninja \
         -DDEQP_TARGET=wayland \
         -DCMAKE_BUILD_TYPE=Release \
-        $EXTRA_CMAKE_ARGS
+        -DSELECTED_BUILD_TARGETS="deqp-egl" \
+        ${EXTRA_CMAKE_ARGS:-}
     ninja modules/egl/deqp-egl
-    mv /deqp/modules/egl/deqp-egl /deqp/modules/egl/deqp-egl-wayland
+    mv modules/egl/deqp-egl{,-wayland}
+  fi
 fi
 
 cmake -S /VK-GL-CTS -B . -G Ninja \
-      -DDEQP_TARGET=${DEQP_TARGET:-default} \
+      -DDEQP_TARGET=${DEQP_TARGET} \
       -DCMAKE_BUILD_TYPE=Release \
-      $EXTRA_CMAKE_ARGS
+      -DSELECTED_BUILD_TARGETS="${CMAKE_SBT}" \
+      ${EXTRA_CMAKE_ARGS:-}
 
 # Make sure `default` doesn't silently stop detecting one of the platforms we care about
 if [ "${DEQP_TARGET}" = 'default' ]; then
@@ -109,57 +249,73 @@ if [ "${DEQP_TARGET}" = 'default' ]; then
   grep -q DEQP_SUPPORT_XCB=1 build.ninja
 fi
 
-mold --run ninja
+ninja "${deqp_build_targets[@]}"
 
-if [ "${DEQP_TARGET}" = 'android' ]; then
-    mv /deqp/modules/egl/deqp-egl /deqp/modules/egl/deqp-egl-android
+if [ "$DEQP_API" != tools ]; then
+    # Copy out the mustpass lists we want.
+    mkdir -p mustpass
+
+    if [ "${DEQP_API}" = 'VK' ] || [ "${DEQP_API}" = 'VK-main' ]; then
+        for mustpass in $(< /VK-GL-CTS/external/vulkancts/mustpass/main/vk-default.txt) ; do
+            cat /VK-GL-CTS/external/vulkancts/mustpass/main/$mustpass \
+                >> mustpass/vk-main.txt
+        done
+    fi
+
+    if [ "${DEQP_API}" = 'GL' ]; then
+        cp \
+            /VK-GL-CTS/external/openglcts/data/gl_cts/data/mustpass/gl/khronos_mustpass/main/*-main.txt \
+            mustpass/
+        cp \
+            /VK-GL-CTS/external/openglcts/data/gl_cts/data/mustpass/gl/khronos_mustpass_single/main/*-single.txt \
+            mustpass/
+    fi
+
+    if [ "${DEQP_API}" = 'GLES' ]; then
+        cp \
+            /VK-GL-CTS/external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/*.txt \
+            mustpass/
+        cp \
+            /VK-GL-CTS/external/openglcts/data/gl_cts/data/mustpass/egl/aosp_mustpass/main/egl-main.txt \
+            mustpass/
+        cp \
+            /VK-GL-CTS/external/openglcts/data/gl_cts/data/mustpass/gles/khronos_mustpass/main/*-main.txt \
+            mustpass/
+    fi
+
+    # Compress the caselists, since Vulkan's in particular are gigantic; higher
+    # compression levels provide no real measurable benefit.
+    zstd -f -1 --rm mustpass/*.txt
 fi
 
-# Copy out the mustpass lists we want.
-mkdir /deqp/mustpass
-for mustpass in $(< /VK-GL-CTS/external/vulkancts/mustpass/main/vk-default.txt) ; do
-    cat /VK-GL-CTS/external/vulkancts/mustpass/main/$mustpass \
-        >> /deqp/mustpass/vk-master.txt
-done
-
-if [ "${DEQP_TARGET}" != 'android' ]; then
-    cp \
-        /deqp/external/openglcts/modules/gl_cts/data/mustpass/gles/aosp_mustpass/3.2.6.x/*.txt \
-        /deqp/mustpass/.
-    cp \
-        /deqp/external/openglcts/modules/gl_cts/data/mustpass/egl/aosp_mustpass/3.2.6.x/egl-master.txt \
-        /deqp/mustpass/.
-    cp \
-        /deqp/external/openglcts/modules/gl_cts/data/mustpass/gles/khronos_mustpass/3.2.6.x/*-master.txt \
-        /deqp/mustpass/.
-    cp \
-        /deqp/external/openglcts/modules/gl_cts/data/mustpass/gl/khronos_mustpass/4.6.1.x/*-master.txt \
-        /deqp/mustpass/.
-    cp \
-        /deqp/external/openglcts/modules/gl_cts/data/mustpass/gl/khronos_mustpass_single/4.6.1.x/*-single.txt \
-        /deqp/mustpass/.
-
+if [ "$DEQP_API" = tools ]; then
     # Save *some* executor utils, but otherwise strip things down
     # to reduct deqp build size:
-    mkdir /deqp/executor.save
-    cp /deqp/executor/testlog-to-* /deqp/executor.save
-    rm -rf /deqp/executor
-    mv /deqp/executor.save /deqp/executor
+    mv executor/testlog-to-* .
+    rm -rf executor
 fi
 
 # Remove other mustpass files, since we saved off the ones we wanted to conventient locations above.
-rm -rf /deqp/external/openglcts/modules/gl_cts/data/mustpass
-rm -rf /deqp/external/vulkancts/modules/vulkan/vk-master*
-rm -rf /deqp/external/vulkancts/modules/vulkan/vk-default
+rm -rf assets/**/mustpass/
+rm -rf external/**/mustpass/
+rm -rf external/vulkancts/modules/vulkan/vk-main*
+rm -rf external/vulkancts/modules/vulkan/vk-default
 
-rm -rf /deqp/external/openglcts/modules/cts-runner
-rm -rf /deqp/modules/internal
-rm -rf /deqp/execserver
-rm -rf /deqp/framework
+rm -rf external/openglcts/modules/cts-runner
+rm -rf modules/internal
+rm -rf execserver
+rm -rf framework
 find . -depth \( -iname '*cmake*' -o -name '*ninja*' -o -name '*.o' -o -name '*.a' \) -exec rm -rf {} \;
-${STRIP_CMD:-strip} external/vulkancts/modules/vulkan/deqp-vk
-${STRIP_CMD:-strip} external/openglcts/modules/glcts
-${STRIP_CMD:-strip} modules/*/deqp-*
+if [ "${DEQP_API}" = 'VK' ] || [ "${DEQP_API}" = 'VK-main' ]; then
+  ${STRIP_CMD:-strip} external/vulkancts/modules/vulkan/deqp-vk
+fi
+if [ "${DEQP_API}" = 'GL' ] || [ "${DEQP_API}" = 'GLES' ]; then
+  ${STRIP_CMD:-strip} external/openglcts/modules/glcts
+fi
+if [ "${DEQP_API}" = 'GLES' ]; then
+  ${STRIP_CMD:-strip} modules/*/deqp-*
+fi
 du -sh ./*
-rm -rf /VK-GL-CTS
 popd
+
+section_end deqp-$deqp_api

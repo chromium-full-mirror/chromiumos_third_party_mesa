@@ -62,6 +62,24 @@ struct spirv_builder {
    unsigned local_vars_begin;
 };
 
+struct spriv_tex_src {
+   SpvId src;
+   SpvId cl_sampler;
+   SpvId coord;
+   SpvId proj;
+   SpvId bias;
+   SpvId lod;
+   SpvId dref;
+   SpvId dx;
+   SpvId dy;
+   SpvId const_offset;
+   SpvId offset;
+   SpvId sample;
+   SpvId tex_offset;
+   SpvId min_lod;
+   bool sparse;
+};
+
 static inline SpvId
 spirv_builder_new_id(struct spirv_builder *b)
 {
@@ -90,6 +108,10 @@ spirv_builder_emit_name(struct spirv_builder *b, SpvId target,
 void
 spirv_builder_emit_decoration(struct spirv_builder *b, SpvId target,
                               SpvDecoration decoration);
+
+void
+spirv_builder_emit_fp_fast_math_mode(struct spirv_builder *b, SpvId target,
+                                     SpvFPFastMathModeMask fp_mode);
 
 void
 spirv_builder_emit_rounding_mode(struct spirv_builder *b, SpvId target,
@@ -148,6 +170,14 @@ spirv_builder_emit_member_offset(struct spirv_builder *b, SpvId target,
                                  uint32_t member, uint32_t offset);
 
 void
+spirv_builder_emit_member_matrix_stride(struct spirv_builder *b, SpvId target,
+                                        uint32_t member, uint32_t stride);
+
+void
+spirv_builder_emit_member_matrix_major(struct spirv_builder *b, SpvId target,
+                                       uint32_t member, bool rowmajor);
+
+void
 spirv_builder_emit_entry_point(struct spirv_builder *b,
                                SpvExecutionModel exec_model, SpvId entry_point,
                                const char *name, const SpvId interfaces[],
@@ -159,8 +189,9 @@ void
 spirv_builder_emit_exec_mode_literal3(struct spirv_builder *b, SpvId entry_point,
                                      SpvExecutionMode exec_mode, uint32_t param[3]);
 void
-spirv_builder_emit_exec_mode_id3(struct spirv_builder *b, SpvId entry_point,
-                                 SpvExecutionMode exec_mode, SpvId param[3]);
+spirv_builder_emit_exec_mode_id(struct spirv_builder *b, SpvId entry_point,
+                                SpvExecutionMode exec_mode,
+                                SpvId *param, size_t num_params);
 void
 spirv_builder_emit_exec_mode(struct spirv_builder *b, SpvId entry_point,
                              SpvExecutionMode exec_mode);
@@ -185,16 +216,20 @@ spirv_builder_emit_undef(struct spirv_builder *b, SpvId result_type);
 
 SpvId
 spirv_builder_emit_load(struct spirv_builder *b, SpvId result_type,
-                        SpvId pointer);
+                        SpvId pointer, bool coherent);
 
 SpvId
 spirv_builder_emit_load_aligned(struct spirv_builder *b, SpvId result_type, SpvId pointer, unsigned alignment, bool coherent);
+
+SpvId
+spirv_builder_emit_load_volatile(struct spirv_builder *b, SpvId result_type, SpvId pointer);
+
 void
 spirv_builder_emit_atomic_store(struct spirv_builder *b, SpvId pointer, SpvScope scope,
                                 SpvMemorySemanticsMask semantics, SpvId object);
 
 void
-spirv_builder_emit_store(struct spirv_builder *b, SpvId pointer, SpvId object);
+spirv_builder_emit_store(struct spirv_builder *b, SpvId pointer, SpvId object, bool coherent);
 void
 spirv_builder_emit_store_aligned(struct spirv_builder *b, SpvId pointer, SpvId object, unsigned alignment, bool coherent);
 
@@ -218,8 +253,16 @@ spirv_builder_emit_binop(struct spirv_builder *b, SpvOp op, SpvId result_type,
                          SpvId operand0, SpvId operand1);
 
 SpvId
+spirv_builder_emit_binop_subgroup(struct spirv_builder *b, SpvOp op, SpvId result_type,
+                                  SpvId operand0, SpvId operand1);
+
+SpvId
 spirv_builder_emit_triop(struct spirv_builder *b, SpvOp op, SpvId result_type,
                          SpvId operand0, SpvId operand1, SpvId operand2);
+
+SpvId
+spirv_builder_emit_triop_subgroup(struct spirv_builder *b, SpvOp op, SpvId result_type,
+                                  SpvId operand0, SpvId operand1, SpvId operand2);
 
 SpvId
 spirv_builder_emit_quadop(struct spirv_builder *b, SpvOp op, SpvId result_type,
@@ -297,17 +340,7 @@ SpvId
 spirv_builder_emit_image_sample(struct spirv_builder *b,
                                 SpvId result_type,
                                 SpvId sampled_image,
-                                SpvId coordinate,
-                                bool proj,
-                                SpvId lod,
-                                SpvId bias,
-                                SpvId dref,
-                                SpvId dx,
-                                SpvId dy,
-                                SpvId const_offset,
-                                SpvId offset,
-                                SpvId min_lod,
-                                bool sparse);
+                                const struct spriv_tex_src *src);
 
 SpvId
 spirv_builder_emit_image(struct spirv_builder *b, SpvId result_type,
@@ -327,8 +360,8 @@ spirv_builder_emit_image_read(struct spirv_builder *b,
                               SpvId coordinate,
                               SpvId lod,
                               SpvId sample,
-                              SpvId offset,
-                              bool sparse);
+                              bool sparse,
+                              bool coherent);
 
 void
 spirv_builder_emit_image_write(struct spirv_builder *b,
@@ -337,30 +370,19 @@ spirv_builder_emit_image_write(struct spirv_builder *b,
                                SpvId texel,
                                SpvId lod,
                                SpvId sample,
-                               SpvId offset);
+                               bool coherent);
 
 SpvId
 spirv_builder_emit_image_fetch(struct spirv_builder *b,
                                SpvId result_type,
                                SpvId image,
-                               SpvId coordinate,
-                               SpvId lod,
-                               SpvId sample,
-                               SpvId const_offset,
-                               SpvId offset,
-                               bool sparse);
+                               const struct spriv_tex_src *src);
 SpvId
 spirv_builder_emit_image_gather(struct spirv_builder *b,
                                SpvId result_type,
                                SpvId image,
-                               SpvId coordinate,
-                               SpvId component,
-                               SpvId lod,
-                               SpvId sample,
-                               SpvId const_offset,
-                               SpvId offset,
-                               SpvId dref,
-                               bool sparse);
+                               const struct spriv_tex_src *src,
+                               SpvId component);
 
 SpvId
 spirv_builder_emit_image_query_size(struct spirv_builder *b,
@@ -460,6 +482,9 @@ SpvId
 spirv_builder_const_float(struct spirv_builder *b, int width, double val);
 
 SpvId
+spirv_builder_const_null(struct spirv_builder *b, SpvId result_type);
+
+SpvId
 spirv_builder_const_composite(struct spirv_builder *b, SpvId result_type,
                               const SpvId constituents[],
                               size_t num_constituents);
@@ -481,6 +506,12 @@ spirv_builder_emit_control_barrier(struct spirv_builder *b, SpvScope scope, SpvS
 
 SpvId
 spirv_builder_import(struct spirv_builder *b, const char *name);
+
+void
+spirv_builder_emit_mesh_outputs(struct spirv_builder *b, SpvId vtx_count, SpvId prim_count);
+
+void
+spirv_builder_emit_launch_mesh(struct spirv_builder *b, SpvId x, SpvId y, SpvId z, SpvId task_block);
 
 size_t
 spirv_builder_get_num_words(struct spirv_builder *b);

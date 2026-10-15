@@ -63,6 +63,8 @@ struct etna_sampler_view {
    /* sampler offset +4*sampler, interleave when committing state */
    uint32_t config0;
    uint32_t config0_mask;
+   uint32_t config0_native; /* config0 with native byte order format (A8B8G8R8) */
+   bool has_rb_swap;
    uint32_t config1;
    uint32_t config_3d;
    uint32_t size;
@@ -81,13 +83,27 @@ etna_sampler_view(struct pipe_sampler_view *view)
    return (struct etna_sampler_view *)view;
 }
 
+/* Return the config0 value for the sampler view, selecting between PE-internal
+ * format and native byte order format based on the resource's shared state. */
+static inline uint32_t
+etna_sampler_view_config0(struct etna_sampler_view *sv)
+{
+   if (sv->has_rb_swap) {
+      struct etna_resource *rsc = etna_resource(sv->base.texture);
+
+      if (rsc->shared && rsc->shared_native_order)
+         return sv->config0_native;
+   }
+
+   return sv->config0;
+}
+
 static void *
 etna_create_sampler_state_state(struct pipe_context *pipe,
                           const struct pipe_sampler_state *ss)
 {
    struct etna_sampler_state *cs = CALLOC_STRUCT(etna_sampler_state);
    struct etna_context *ctx = etna_context(pipe);
-   struct etna_screen *screen = ctx->screen;
    const bool ansio = ss->max_anisotropy > 1;
    const bool mipmap = ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
 
@@ -110,8 +126,8 @@ etna_create_sampler_state_state(struct pipe_context *pipe,
       cs->config0 |= VIVS_TE_SAMPLER_CONFIG0_ROUND_UV;
    }
 
-   cs->config1 = screen->specs.seamless_cube_map ?
-      COND(ss->seamless_cube_map, VIVS_TE_SAMPLER_CONFIG1_SEAMLESS_CUBE_MAP) : 0;
+   cs->config1 =
+      COND(ss->seamless_cube_map, VIVS_TE_SAMPLER_CONFIG1_SEAMLESS_CUBE_MAP);
 
    cs->config_lod =
       COND(ss->lod_bias != 0.0 && mipmap, VIVS_TE_SAMPLER_LOD_CONFIG_BIAS_ENABLE) |
@@ -140,7 +156,7 @@ etna_create_sampler_state_state(struct pipe_context *pipe,
       VIVS_NTE_SAMPLER_BASELOD_COMPARE_FUNC(translate_texture_compare(ss->compare_func));
 
    /* force nearest filting for nir_lower_sample_tex_compare(..) */
-   if ((ctx->screen->specs.halti < 2) && ss->compare_mode) {
+   if ((ctx->screen->info->halti < 2) && ss->compare_mode) {
       cs->config0 &= ~VIVS_TE_SAMPLER_CONFIG0_MIN__MASK;
       cs->config0 &= ~VIVS_TE_SAMPLER_CONFIG0_MAG__MASK;
 
@@ -165,7 +181,13 @@ etna_create_sampler_view_state(struct pipe_context *pctx, struct pipe_resource *
    struct etna_sampler_view *sv = CALLOC_STRUCT(etna_sampler_view);
    struct etna_context *ctx = etna_context(pctx);
    struct etna_screen *screen = ctx->screen;
-   const uint32_t format = translate_texture_format(so->format);
+   uint32_t format = translate_texture_format(so->format, screen);
+
+   /* For RB_SWAP formats, pre-compute the alternative texture format for when
+    * shared resources hold data in native byte order (RGBA). */
+   const bool rb_swap = translate_pe_format_rb_swap(so->format);
+   const uint32_t native_format = rb_swap ? remap_texture_format_rb_swap(format) : 0;
+
    const bool ext = !!(format & EXT_FORMAT);
    const bool astc = !!(format & ASTC_FORMAT);
    const bool srgb = util_format_is_srgb(so->format);
@@ -262,7 +284,7 @@ etna_create_sampler_view_state(struct pipe_context *pctx, struct pipe_resource *
 
    /* Workaround for npot textures -- it appears that only CLAMP_TO_EDGE is
     * supported when the appropriate capability is not set. */
-   if (!screen->specs.npot_tex_any_wrap &&
+   if (!etna_core_has_feature(screen->info, ETNA_FEATURE_NON_POWER_OF_TWO) &&
        (!util_is_power_of_two_or_zero(res->base.width0) ||
         !util_is_power_of_two_or_zero(res->base.height0))) {
       sv->config0_mask = ~(VIVS_TE_SAMPLER_CONFIG0_UWRAP__MASK |
@@ -270,6 +292,12 @@ etna_create_sampler_view_state(struct pipe_context *pctx, struct pipe_resource *
       sv->config0 |=
          VIVS_TE_SAMPLER_CONFIG0_UWRAP(TEXTURE_WRAPMODE_CLAMP_TO_EDGE) |
          VIVS_TE_SAMPLER_CONFIG0_VWRAP(TEXTURE_WRAPMODE_CLAMP_TO_EDGE);
+   }
+
+   if (rb_swap) {
+      sv->config0_native = (sv->config0 & ~VIVS_TE_SAMPLER_CONFIG0_FORMAT__MASK) |
+                           VIVS_TE_SAMPLER_CONFIG0_FORMAT(native_format);
+      sv->has_rb_swap = true;
    }
 
    return &sv->base;
@@ -356,7 +384,13 @@ etna_emit_new_texture_state(struct etna_context *ctx)
                struct etna_sampler_state *ss = etna_sampler_state(ctx->sampler[x]);
                struct etna_sampler_view *sv = etna_sampler_view(ctx->sampler_view[x]);
 
-               val = (ss->config0 & sv->config0_mask) | sv->config0;
+               val = (ss->config0 & sv->config0_mask) | etna_sampler_view_config0(sv);
+
+               if (util_format_description(sv->base.format)->colorspace == UTIL_FORMAT_COLORSPACE_ZS &&
+                  ss->base.min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR) {
+                  val &= ~VIVS_NTE_SAMPLER_CONFIG0_MIP__MASK;
+                  val |= VIVS_NTE_SAMPLER_CONFIG0_MIP(TEXTURE_FILTER_NEAREST);
+               }
             }
 
             /*10000*/ EMIT_STATE(NTE_SAMPLER_CONFIG0(x), val);
@@ -364,7 +398,6 @@ etna_emit_new_texture_state(struct etna_context *ctx)
       }
    }
    if (unlikely(dirty & (ETNA_DIRTY_SAMPLER_VIEWS))) {
-      struct etna_sampler_state *ss;
       struct etna_sampler_view *sv;
 
       for (int x = 0; x < VIVS_NTE_SAMPLER__LEN; ++x) {
@@ -373,6 +406,11 @@ etna_emit_new_texture_state(struct etna_context *ctx)
             /*10080*/ EMIT_STATE(NTE_SAMPLER_SIZE(x), sv->size);
          }
       }
+   }
+   if (unlikely(dirty & (ETNA_DIRTY_SAMPLER_VIEWS | ETNA_DIRTY_SAMPLERS))) {
+      struct etna_sampler_state *ss;
+      struct etna_sampler_view *sv;
+
       for (int x = 0; x < VIVS_NTE_SAMPLER__LEN; ++x) {
          if ((1 << x) & active_samplers) {
             ss = etna_sampler_state(ctx->sampler[x]);
@@ -385,11 +423,6 @@ etna_emit_new_texture_state(struct etna_context *ctx)
             /*10100*/ EMIT_STATE(NTE_SAMPLER_LOG_SIZE(x), log_size);
          }
       }
-   }
-   if (unlikely(dirty & (ETNA_DIRTY_SAMPLER_VIEWS | ETNA_DIRTY_SAMPLERS))) {
-      struct etna_sampler_state *ss;
-      struct etna_sampler_view *sv;
-
       for (int x = 0; x < VIVS_NTE_SAMPLER__LEN; ++x) {
          if ((1 << x) & active_samplers) {
             ss = etna_sampler_state(ctx->sampler[x]);
@@ -405,6 +438,7 @@ etna_emit_new_texture_state(struct etna_context *ctx)
                                  VIVS_TE_SAMPLER_LOD_CONFIG_MIN(min_lod));
          }
       }
+   }
    if (unlikely(dirty & (ETNA_DIRTY_SAMPLER_VIEWS))) {
       /* only LOD0 is valid for this register */
       for (int x = 0; x < VIVS_NTE_SAMPLER__LEN; ++x) {
@@ -414,6 +448,10 @@ etna_emit_new_texture_state(struct etna_context *ctx)
          }
       }
    }
+   if (unlikely(dirty & (ETNA_DIRTY_SAMPLER_VIEWS | ETNA_DIRTY_SAMPLERS))) {
+      struct etna_sampler_state *ss;
+      struct etna_sampler_view *sv;
+
       for (int x = 0; x < VIVS_NTE_SAMPLER__LEN; ++x) {
          if ((1 << x) & active_samplers) {
             ss = etna_sampler_state(ctx->sampler[x]);
@@ -491,8 +529,13 @@ etna_emit_texture_state(struct etna_context *ctx)
             if ((1 << x) & active_samplers) {
                struct etna_sampler_state *ss = etna_sampler_state(ctx->sampler[x]);
                struct etna_sampler_view *sv = etna_sampler_view(ctx->sampler_view[x]);
+               val = (ss->config0 & sv->config0_mask) | etna_sampler_view_config0(sv);
 
-               val = (ss->config0 & sv->config0_mask) | sv->config0;
+               if (util_format_description(sv->base.format)->colorspace == UTIL_FORMAT_COLORSPACE_ZS &&
+                  ss->base.min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR) {
+                  val &= ~VIVS_TE_SAMPLER_CONFIG0_MIP__MASK;
+                  val |= VIVS_TE_SAMPLER_CONFIG0_MIP(TEXTURE_FILTER_NEAREST);
+               }
             }
 
             /*02000*/ EMIT_STATE(TE_SAMPLER_CONFIG0(x), val);
@@ -500,7 +543,6 @@ etna_emit_texture_state(struct etna_context *ctx)
       }
    }
    if (unlikely(dirty & (ETNA_DIRTY_SAMPLER_VIEWS))) {
-      struct etna_sampler_state *ss;
       struct etna_sampler_view *sv;
 
       for (int x = 0; x < VIVS_TE_SAMPLER__LEN; ++x) {
@@ -509,6 +551,11 @@ etna_emit_texture_state(struct etna_context *ctx)
             /*02040*/ EMIT_STATE(TE_SAMPLER_SIZE(x), sv->size);
          }
       }
+   }
+   if (unlikely(dirty & (ETNA_DIRTY_SAMPLER_VIEWS | ETNA_DIRTY_SAMPLERS))) {
+      struct etna_sampler_state *ss;
+      struct etna_sampler_view *sv;
+
       for (int x = 0; x < VIVS_TE_SAMPLER__LEN; ++x) {
          if ((1 << x) & active_samplers) {
             ss = etna_sampler_state(ctx->sampler[x]);
@@ -521,11 +568,6 @@ etna_emit_texture_state(struct etna_context *ctx)
             /*02080*/ EMIT_STATE(TE_SAMPLER_LOG_SIZE(x), log_size);
          }
       }
-   }
-   if (unlikely(dirty & (ETNA_DIRTY_SAMPLER_VIEWS | ETNA_DIRTY_SAMPLERS))) {
-      struct etna_sampler_state *ss;
-      struct etna_sampler_view *sv;
-
       for (int x = 0; x < VIVS_TE_SAMPLER__LEN; ++x) {
          if ((1 << x) & active_samplers) {
             ss = etna_sampler_state(ctx->sampler[x]);
@@ -614,11 +656,13 @@ etna_texture_state_init(struct pipe_context *pctx)
    ctx->base.delete_sampler_state = etna_delete_sampler_state_state;
    ctx->base.create_sampler_view = etna_create_sampler_view_state;
    ctx->base.sampler_view_destroy = etna_sampler_view_state_destroy;
+   ctx->base.sampler_view_release = u_default_sampler_view_release;
+   ctx->base.resource_release = u_default_resource_release;
    ctx->ts_for_sampler_view = etna_ts_for_sampler_view_state;
 
    STATIC_ASSERT(VIVS_TE_SAMPLER_LOD_ADDR__LEN == VIVS_NTE_SAMPLER_ADDR_LOD__LEN);
 
-   if (ctx->screen->specs.halti >= 1)
+   if (ctx->screen->info->halti >= 1)
       ctx->emit_texture_state = etna_emit_new_texture_state;
    else
       ctx->emit_texture_state = etna_emit_texture_state;

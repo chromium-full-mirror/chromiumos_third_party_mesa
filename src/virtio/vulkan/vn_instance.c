@@ -20,8 +20,6 @@
 #include "vn_renderer.h"
 #include "vn_ring.h"
 
-#define VN_INSTANCE_RING_SIZE (128 * 1024)
-
 /*
  * Instance extensions add instance-level or physical-device-level
  * functionalities.  It seems renderer support is either unnecessary or
@@ -35,11 +33,16 @@ static const struct vk_instance_extension_table
       .KHR_external_memory_capabilities = true,
       .KHR_external_semaphore_capabilities = true,
       .KHR_get_physical_device_properties2 = true,
+      .EXT_debug_report = true,
+      .EXT_debug_utils = true,
 
 #ifdef VN_USE_WSI_PLATFORM
       .KHR_get_surface_capabilities2 = true,
       .KHR_surface = true,
+      .KHR_surface_maintenance1 = true,
       .KHR_surface_protected_capabilities = true,
+      .EXT_surface_maintenance1 = true,
+      .EXT_swapchain_colorspace = true,
 #endif
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
       .KHR_wayland_surface = true,
@@ -49,6 +52,19 @@ static const struct vk_instance_extension_table
 #endif
 #ifdef VK_USE_PLATFORM_XLIB_KHR
       .KHR_xlib_surface = true,
+#endif
+#ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
+      .EXT_acquire_xlib_display = true,
+#endif
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+      .EXT_headless_surface = true,
+#endif
+#ifdef VK_USE_PLATFORM_DISPLAY_KHR
+      .KHR_display = true,
+      .KHR_get_display_properties2 = true,
+      .EXT_direct_mode_display = true,
+      .EXT_display_surface_counter = true,
+      .EXT_acquire_drm_display = true,
 #endif
    };
 
@@ -99,7 +115,7 @@ vn_instance_init_renderer_versions(struct vn_instance *instance)
 
    /* request at least VN_MIN_RENDERER_VERSION internally */
    instance->renderer_api_version =
-      MAX2(instance->base.base.app_info.api_version, VN_MIN_RENDERER_VERSION);
+      MAX2(instance->base.vk.app_info.api_version, VN_MIN_RENDERER_VERSION);
 
    /* instance version for internal use is capped */
    instance_version = MIN3(instance_version, instance->renderer_api_version,
@@ -114,8 +130,6 @@ vn_instance_init_renderer_versions(struct vn_instance *instance)
 static inline void
 vn_instance_fini_ring(struct vn_instance *instance)
 {
-   mtx_destroy(&instance->ring.roundtrip_mutex);
-
    vn_watchdog_fini(&instance->ring.watchdog);
 
    list_for_each_entry_safe(struct vn_tls_ring, tls_ring,
@@ -130,10 +144,18 @@ vn_instance_init_ring(struct vn_instance *instance)
 {
    /* 32-bit seqno for renderer roundtrips */
    static const size_t extra_size = sizeof(uint32_t);
-   struct vn_ring_layout layout;
-   vn_ring_get_layout(VN_INSTANCE_RING_SIZE, extra_size, &layout);
 
-   instance->ring.ring = vn_ring_create(instance, &layout);
+   /* default instance ring size */
+   static const size_t buf_size = 128 * 1024;
+
+   /* order of 4 for performant async cmd enqueue */
+   static const uint8_t direct_order = 4;
+
+   struct vn_ring_layout layout;
+   vn_ring_get_layout(buf_size, extra_size, &layout);
+
+   instance->ring.ring = vn_ring_create(instance, &layout, direct_order,
+                                        false /* is_tls_ring */);
    if (!instance->ring.ring)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -141,16 +163,13 @@ vn_instance_init_ring(struct vn_instance *instance)
 
    vn_watchdog_init(&instance->ring.watchdog);
 
-   mtx_init(&instance->ring.roundtrip_mutex, mtx_plain);
-   instance->ring.roundtrip_next = 1;
-
    return VK_SUCCESS;
 }
 
 static VkResult
 vn_instance_init_renderer(struct vn_instance *instance)
 {
-   const VkAllocationCallbacks *alloc = &instance->base.base.alloc;
+   const VkAllocationCallbacks *alloc = &instance->base.vk.alloc;
 
    VkResult result = vn_renderer_create(instance, alloc, &instance->renderer);
    if (result != VK_SUCCESS)
@@ -163,7 +182,7 @@ vn_instance_init_renderer(struct vn_instance *instance)
          vn_log(instance, "wire format version %d != %d",
                 renderer_info->wire_format_version, version);
       }
-      return VK_ERROR_INITIALIZATION_FAILED;
+      goto out_renderer_destroy;
    }
 
    version = vn_info_vk_xml_version();
@@ -179,7 +198,7 @@ vn_instance_init_renderer(struct vn_instance *instance)
                 VK_VERSION_MINOR(VN_MIN_RENDERER_VERSION),
                 VK_VERSION_PATCH(VN_MIN_RENDERER_VERSION));
       }
-      return VK_ERROR_INITIALIZATION_FAILED;
+      goto out_renderer_destroy;
    }
 
    uint32_t spec_version =
@@ -205,54 +224,27 @@ vn_instance_init_renderer(struct vn_instance *instance)
              renderer_info->vk_ext_command_serialization_spec_version);
       vn_log(instance, "VK_MESA_venus_protocol spec version %d",
              renderer_info->vk_mesa_venus_protocol_spec_version);
-      vn_log(instance, "supports blob id 0: %d",
-             renderer_info->supports_blob_id_0);
-      vn_log(instance, "allow_vk_wait_syncs: %d",
-             renderer_info->allow_vk_wait_syncs);
-      vn_log(instance, "supports_multiple_timelines: %d",
-             renderer_info->supports_multiple_timelines);
    }
 
    return VK_SUCCESS;
-}
 
-VkResult
-vn_instance_submit_roundtrip(struct vn_instance *instance,
-                             uint64_t *roundtrip_seqno)
-{
-   const uint64_t ring_id = vn_ring_get_id(instance->ring.ring);
-   uint32_t local_data[8];
-   struct vn_cs_encoder local_enc =
-      VN_CS_ENCODER_INITIALIZER_LOCAL(local_data, sizeof(local_data));
-
-   mtx_lock(&instance->ring.roundtrip_mutex);
-   const uint64_t seqno = instance->ring.roundtrip_next++;
-   vn_encode_vkSubmitVirtqueueSeqnoMESA(&local_enc, 0, ring_id, seqno);
-   VkResult result = vn_renderer_submit_simple(
-      instance->renderer, local_data, vn_cs_encoder_get_len(&local_enc));
-   mtx_unlock(&instance->ring.roundtrip_mutex);
-
-   *roundtrip_seqno = seqno;
-   return result;
-}
-
-void
-vn_instance_wait_roundtrip(struct vn_instance *instance,
-                           uint64_t roundtrip_seqno)
-{
-   vn_async_vkWaitVirtqueueSeqnoMESA(instance->ring.ring, roundtrip_seqno);
+out_renderer_destroy:
+   vn_renderer_destroy(instance->renderer, alloc);
+   /* needed by stub instance creation */
+   instance->renderer = NULL;
+   return VK_ERROR_INITIALIZATION_FAILED;
 }
 
 /* instance commands */
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_EnumerateInstanceVersion(uint32_t *pApiVersion)
 {
    *pApiVersion = VN_MAX_API_VERSION;
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_EnumerateInstanceExtensionProperties(const char *pLayerName,
                                         uint32_t *pPropertyCount,
                                         VkExtensionProperties *pProperties)
@@ -264,7 +256,7 @@ vn_EnumerateInstanceExtensionProperties(const char *pLayerName,
       &vn_instance_supported_extensions, pPropertyCount, pProperties);
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
                                     VkLayerProperties *pProperties)
 {
@@ -272,14 +264,11 @@ vn_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                   const VkAllocationCallbacks *pAllocator,
                   VkInstance *pInstance)
 {
-   vn_trace_init();
-   VN_TRACE_FUNC();
-
    const VkAllocationCallbacks *alloc =
       pAllocator ? pAllocator : vk_default_allocator();
    struct vn_instance *instance;
@@ -305,14 +294,17 @@ vn_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       return vn_error(NULL, result);
    }
 
+   /* util_cpu_trace_init is called by vk_instance_init */
+   VN_TRACE_FUNC();
+
+   VkInstance instance_handle = vn_instance_to_handle(instance);
    /* ring_idx = 0 reserved for CPU timeline */
    instance->ring_idx_used_mask = 0x1;
 
    mtx_init(&instance->physical_device.mutex, mtx_plain);
    mtx_init(&instance->ring_idx_mutex, mtx_plain);
 
-   if (!vn_icd_supports_api_version(
-          instance->base.base.app_info.api_version)) {
+   if (!vn_icd_supports_api_version(instance->base.vk.app_info.api_version)) {
       result = VK_ERROR_INCOMPATIBLE_DRIVER;
       goto out_mtx_destroy;
    }
@@ -323,6 +315,11 @@ vn_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    }
 
    result = vn_instance_init_renderer(instance);
+   if (result == VK_ERROR_INITIALIZATION_FAILED) {
+      assert(!instance->renderer);
+      *pInstance = instance_handle;
+      return VK_SUCCESS;
+   }
    if (result != VK_SUCCESS)
       goto out_mtx_destroy;
 
@@ -348,7 +345,7 @@ vn_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    pCreateInfo = &local_create_info;
 
    VkApplicationInfo local_app_info;
-   if (instance->base.base.app_info.api_version <
+   if (instance->base.vk.app_info.api_version <
        instance->renderer_api_version) {
       if (pCreateInfo->pApplicationInfo) {
          local_app_info = *pCreateInfo->pApplicationInfo;
@@ -362,7 +359,6 @@ vn_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       local_create_info.pApplicationInfo = &local_app_info;
    }
 
-   VkInstance instance_handle = vn_instance_to_handle(instance);
    result = vn_call_vkCreateInstance(instance->ring.ring, pCreateInfo, NULL,
                                      &instance_handle);
    if (result != VK_SUCCESS)
@@ -372,10 +368,10 @@ vn_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                       ARRAY_SIZE(vn_dri_options));
    driParseConfigFiles(&instance->dri_options,
                        &instance->available_dri_options, 0, "venus", NULL,
-                       NULL, instance->base.base.app_info.app_name,
-                       instance->base.base.app_info.app_version,
-                       instance->base.base.app_info.engine_name,
-                       instance->base.base.app_info.engine_version);
+                       NULL, instance->base.vk.app_info.app_name,
+                       instance->base.vk.app_info.app_version,
+                       instance->base.vk.app_info.engine_name,
+                       instance->base.vk.app_info.engine_version);
 
    instance->renderer->info.has_implicit_fencing =
       driQueryOptionb(&instance->dri_options, "venus_implicit_fencing");
@@ -385,6 +381,11 @@ vn_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    if (VN_DEBUG(INIT)) {
       vn_log(instance, "supports multi-plane wsi format modifiers: %s",
              instance->enable_wsi_multi_plane_modifiers ? "yes" : "no");
+   }
+
+   const char *engine_name = instance->base.vk.app_info.engine_name;
+   if (engine_name) {
+      instance->engine_is_zink = strcmp(engine_name, "mesa zink") == 0;
    }
 
    *pInstance = instance_handle;
@@ -410,17 +411,19 @@ out_mtx_destroy:
    return vn_error(NULL, result);
 }
 
-void
+VKAPI_ATTR void VKAPI_CALL
 vn_DestroyInstance(VkInstance _instance,
                    const VkAllocationCallbacks *pAllocator)
 {
    VN_TRACE_FUNC();
    struct vn_instance *instance = vn_instance_from_handle(_instance);
-   const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &instance->base.base.alloc;
+   const VkAllocationCallbacks *alloc = pAllocator;
 
    if (!instance)
       return;
+
+   if (!alloc)
+      alloc = &instance->base.vk.alloc;
 
    if (instance->physical_device.initialized) {
       for (uint32_t i = 0; i < instance->physical_device.device_count; i++)
@@ -431,16 +434,23 @@ vn_DestroyInstance(VkInstance _instance,
    mtx_destroy(&instance->physical_device.mutex);
    mtx_destroy(&instance->ring_idx_mutex);
 
-   vn_call_vkDestroyInstance(instance->ring.ring, _instance, NULL);
+   if (instance->renderer) {
+      struct vn_ring_submit_command ring_submit;
+      vn_submit_vkDestroyInstance(instance->ring.ring, 0, _instance, NULL,
+                                  &ring_submit);
+      if (ring_submit.ring_seqno_valid)
+         vn_ring_wait_seqno(instance->ring.ring, ring_submit.ring_seqno);
 
-   vn_instance_fini_ring(instance);
+      vn_instance_fini_ring(instance);
 
-   vn_renderer_shmem_pool_fini(instance->renderer,
-                               &instance->reply_shmem_pool);
+      vn_renderer_shmem_pool_fini(instance->renderer,
+                                  &instance->reply_shmem_pool);
 
-   vn_renderer_shmem_pool_fini(instance->renderer, &instance->cs_shmem_pool);
+      vn_renderer_shmem_pool_fini(instance->renderer,
+                                  &instance->cs_shmem_pool);
 
-   vn_renderer_destroy(instance->renderer, alloc);
+      vn_renderer_destroy(instance->renderer, alloc);
+   }
 
    driDestroyOptionCache(&instance->dri_options);
    driDestroyOptionInfo(&instance->available_dri_options);
@@ -449,10 +459,10 @@ vn_DestroyInstance(VkInstance _instance,
    vk_free(alloc, instance);
 }
 
-PFN_vkVoidFunction
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vn_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 {
    struct vn_instance *instance = vn_instance_from_handle(_instance);
-   return vk_instance_get_proc_addr(&instance->base.base,
+   return vk_instance_get_proc_addr(&instance->base.vk,
                                     &vn_instance_entrypoints, pName);
 }

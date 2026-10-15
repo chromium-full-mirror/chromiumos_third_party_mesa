@@ -1,26 +1,7 @@
 /*
  * Copyright © 2017 Intel Corporation
+ * SPDX-License-Identifier: MIT
  *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
- * and/or sell copies of the Software, and to permit persons to whom the
- * Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included
- * in all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
- * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- * DEALINGS IN THE SOFTWARE.
- */
-
-/**
  * @file iris_state.c
  *
  * ============================= GENXML CODE =============================
@@ -94,10 +75,9 @@
 #include "util/u_viewport.h"
 #include "util/u_memory.h"
 #include "util/u_trace_gallium.h"
-#include "drm-uapi/i915_drm.h"
 #include "nir.h"
-#include "intel/compiler/brw_compiler.h"
 #include "intel/common/intel_aux_map.h"
+#include "intel/common/intel_compute_slm.h"
 #include "intel/common/intel_l3_config.h"
 #include "intel/common/intel_sample_positions.h"
 #include "intel/ds/intel_tracepoints.h"
@@ -109,7 +89,16 @@
 #include "iris_utrace.h"
 
 #include "iris_genx_macros.h"
-#include "intel/common/intel_genX_state.h"
+
+#if GFX_VER >= 9
+#include "intel/compiler/brw/brw_compiler.h"
+#include "intel/common/intel_genX_state_brw.h"
+#else
+#include "intel/compiler/elk/elk_compiler.h"
+#include "intel/common/intel_genX_state_elk.h"
+#endif
+
+#include "intel/common/intel_common.h"
 #include "intel/common/intel_guardband.h"
 #include "intel/common/intel_pixel_hash.h"
 #include "intel/common/intel_tiled_render.h"
@@ -305,6 +294,19 @@ translate_wrap(unsigned pipe_wrap)
    return map[pipe_wrap];
 }
 
+#if GFX_VER > 8
+static uint32_t
+translate_tex_filter_mode(unsigned mode)
+{
+   static const unsigned map[] = {
+      [PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE] = STD_FILTER,
+      [PIPE_TEX_REDUCTION_MIN]              = MINIMUM,
+      [PIPE_TEX_REDUCTION_MAX]              = MAXIMUM,
+   };
+   return map[mode];
+}
+#endif
+
 /**
  * Allocate space for some indirect state.
  *
@@ -318,7 +320,7 @@ upload_state(struct u_upload_mgr *uploader,
              unsigned alignment)
 {
    void *p = NULL;
-   u_upload_alloc(uploader, 0, size, alignment, &ref->offset, &ref->res, &p);
+   u_upload_alloc_ref(uploader, 0, size, alignment, &ref->offset, &ref->res, &p);
    return p;
 }
 
@@ -339,7 +341,7 @@ stream_state(struct iris_batch *batch,
 {
    void *ptr = NULL;
 
-   u_upload_alloc(uploader, 0, size, alignment, out_offset, out_res, &ptr);
+   u_upload_alloc_ref(uploader, 0, size, alignment, out_offset, out_res, &ptr);
 
    struct iris_bo *bo = iris_resource_bo(*out_res);
    iris_use_pinned_bo(batch, bo, false, IRIS_DOMAIN_NONE);
@@ -421,6 +423,8 @@ flush_before_state_base_change(struct iris_batch *batch)
     * insufficient, we need to ensure that any rendering operations from
     * other processes are definitely complete before we try to do our own
     * rendering.  It's a bit of a big hammer but it appears to work.
+    *
+    * Render target cache flush before SBA is required by Wa_18039438632.
     */
    iris_emit_end_of_pipe_sync(batch,
                               "change STATE_BASE_ADDRESS (flushes)",
@@ -651,15 +655,24 @@ iris_rewrite_compute_walker_pc(struct iris_batch *batch,
    uint32_t dwords[GENX(COMPUTE_WALKER_length)];
 
    _iris_pack_command(batch, GENX(COMPUTE_WALKER), dwords, cw) {
-      cw.PostSync.Operation          = WriteTimestamp;
-      cw.PostSync.DestinationAddress = addr;
-      cw.PostSync.MOCS               = iris_mocs(NULL, &screen->isl_dev, 0);
+      cw.body.PostSync.Operation = WriteTimestamp;
+      cw.body.PostSync.DestinationAddress = addr;
+      cw.body.PostSync.MOCS = iris_mocs(NULL, &screen->isl_dev, 0);
    }
 
    for (uint32_t i = 0; i < GENX(COMPUTE_WALKER_length); i++)
       walker[i] |= dwords[i];
+
+   /*
+    * TDOD: Add INTEL_NEEDS_WA_14025112257 check once HSD is propogated for all
+    * other impacted platforms.
+    */
+   if (screen->devinfo->ver >= 20 && batch->name == IRIS_BATCH_COMPUTE) {
+      iris_emit_pipe_control_flush(batch, "WA_14025112257",
+                                   PIPE_CONTROL_STATE_CACHE_INVALIDATE);
+   }
 #else
-   unreachable("Unsupported");
+   UNREACHABLE("Unsupported");
 #endif
 }
 
@@ -833,6 +846,7 @@ static void
 iris_emit_l3_config(struct iris_batch *batch,
                     const struct intel_l3_config *cfg)
 {
+#if GFX_VER < 20
    assert(cfg || GFX_VER >= 12);
 
 #if GFX_VER >= 12
@@ -869,6 +883,45 @@ iris_emit_l3_config(struct iris_batch *batch,
          reg.L3FullWayAllocationEnable = true;
 #endif
       }
+   }
+#endif /* GFX_VER < 20 */
+}
+
+void
+genX(emit_urb_config)(struct iris_batch *batch,
+                      bool has_tess_eval,
+                      bool has_geometry)
+{
+   struct iris_screen *screen = batch->screen;
+   struct iris_context *ice = batch->ice;
+
+   intel_get_urb_config(screen->devinfo,
+                        screen->l3_config_3d,
+                        has_tess_eval,
+                        has_geometry,
+                        &ice->shaders.urb.cfg,
+                        &ice->shaders.urb.constrained);
+
+   genX(urb_workaround)(batch, &ice->shaders.urb.cfg);
+
+   for (int i = MESA_SHADER_VERTEX; i <= MESA_SHADER_GEOMETRY; i++) {
+#if GFX_VER >= 12
+      iris_emit_cmd(batch, GENX(3DSTATE_URB_ALLOC_VS), urb) {
+         urb._3DCommandSubOpcode           += i;
+         urb.VSURBEntryAllocationSize       = ice->shaders.urb.cfg.size[i] - 1;
+         urb.VSURBStartingAddressSlice0     = ice->shaders.urb.cfg.start[i];
+         urb.VSURBStartingAddressSliceN     = ice->shaders.urb.cfg.start[i];
+         urb.VSNumberofURBEntriesSlice0     = ice->shaders.urb.cfg.entries[i];
+         urb.VSNumberofURBEntriesSliceN     = ice->shaders.urb.cfg.entries[i];
+      }
+#else
+      iris_emit_cmd(batch, GENX(3DSTATE_URB_VS), urb) {
+         urb._3DCommandSubOpcode += i;
+         urb.VSURBStartingAddress     = ice->shaders.urb.cfg.start[i];
+         urb.VSURBEntryAllocationSize = ice->shaders.urb.cfg.size[i] - 1;
+         urb.VSNumberofURBEntries     = ice->shaders.urb.cfg.entries[i];
+      }
+#endif
    }
 }
 
@@ -964,7 +1017,7 @@ upload_pixel_hashing_tables(struct iris_batch *batch)
       else if (ppipes_of[2] == 1 && ppipes_of[1] == 1 && ppipes_of[0] == 1)
          intel_compute_pixel_hash_table_3way(8, 16, 3, 3, 0, p.ThreeWayTableEntry[0]);
       else
-         unreachable("Illegal fusing.");
+         UNREACHABLE("Illegal fusing.");
    }
 
    iris_emit_cmd(batch, GENX(3DSTATE_3D_MODE), p) {
@@ -1100,12 +1153,33 @@ init_aux_map_state(struct iris_batch *batch);
 static void
 iris_disable_rhwo_optimization(struct iris_batch *batch, bool disable)
 {
-   assert(batch->screen->devinfo->verx10 == 120);
+   assert(batch->screen->devinfo->verx10 >= 120);
 #if GFX_VERx10 == 120
    iris_emit_reg(batch, GENX(COMMON_SLICE_CHICKEN1), c1) {
       c1.RCCRHWOOptimizationDisable = disable;
       c1.RCCRHWOOptimizationDisableMask = true;
    };
+#endif
+#if INTEL_WA_14024015672_GFX_VER
+   if (intel_needs_workaround(batch->screen->devinfo, 14024015672)) {
+      iris_emit_cmd(batch, GENX(3DSTATE_3D_MODE), p) {
+         p.RCCRHWOOptimizationDisable = disable;
+         p.RCCRHWOOptimizationDisableMask = true;
+      }
+   };
+#endif
+   batch->ice->state.rhwo_disabled = disable;
+}
+
+static void
+state_system_mem_fence_address_emit(struct iris_batch *batch)
+{
+#if GFX_VERx10 >= 200
+   struct iris_screen *screen = batch->screen;
+   struct iris_address addr = { .bo = iris_bufmgr_get_mem_fence_bo(screen->bufmgr) };
+   iris_emit_cmd(batch, GENX(STATE_SYSTEM_MEM_FENCE_ADDRESS), mem_fence_addr) {
+      mem_fence_addr.SystemMemoryFenceAddress = addr;
+   }
 #endif
 }
 
@@ -1141,9 +1215,6 @@ iris_init_common_context(struct iris_batch *batch)
       reg.BindingTableAlignment = BTP_18_8;
       reg.BindingTableAlignmentMask = true;
    }
-#define IRIS_BT_OFFSET_SHIFT 3
-#else
-#define IRIS_BT_OFFSET_SHIFT 0
 #endif
 
 #if GFX_VERx10 == 125
@@ -1160,6 +1231,8 @@ iris_init_common_context(struct iris_batch *batch)
       reg.CrossTilePartialWriteMergeEnable = true;
    }
 #endif
+
+   state_system_mem_fence_address_emit(batch);
 }
 
 static void
@@ -1172,7 +1245,7 @@ toggle_protected(struct iris_batch *batch)
    else if (batch->name == IRIS_BATCH_COMPUTE)
       ice = container_of(batch, struct iris_context, batches[IRIS_BATCH_COMPUTE]);
    else
-      unreachable("unhandled batch");
+      UNREACHABLE("unhandled batch");
 
    if (!ice->protected)
       return;
@@ -1194,9 +1267,15 @@ toggle_protected(struct iris_batch *batch)
       pc.ProtectedMemoryEnable = true;
    }
 #else
-   unreachable("Not supported");
+   UNREACHABLE("Not supported");
 #endif
 }
+
+#if GFX_VER >= 20
+#define _3DSTATE_DRAWING_RECTANGLE GENX(3DSTATE_DRAWING_RECTANGLE_FAST)
+#else
+#define _3DSTATE_DRAWING_RECTANGLE GENX(3DSTATE_DRAWING_RECTANGLE)
+#endif
 
 /**
  * Upload the initial GPU state for a render context.
@@ -1295,7 +1374,7 @@ iris_init_render_context(struct iris_batch *batch)
    }
 #endif
 
-#if INTEL_NEEDS_WA_1508744258
+#if INTEL_WA_1508744258_GFX_VER || INTEL_WA_14024015672_GFX_VER
    /* The suggested workaround is:
     *
     *    Disable RHWO by setting 0x7010[14] by default except during resolve
@@ -1335,6 +1414,46 @@ iris_init_render_context(struct iris_batch *batch)
    };
 #endif
 
+#if GFX_VERx10 >= 300
+/* Set value explicitly on init to override possible wrong setting. This bit
+ * default changed from Xe2 to Xe3 and is required to be zero for
+ * Wa_16020518922 as mentioned in bspec 55893.
+ */
+   iris_emit_reg(batch, GENX(CHICKEN_RASTER_2), reg) {
+      reg.DisableAnyMCTRresponsefix = false;
+      reg.DisableAnyMCTRresponsefixMask = true;
+   };
+#endif
+
+#if GFX_VERx10 >= 125
+   iris_emit_cmd(batch, GENX(3DSTATE_3D_MODE), p) {
+      if (devinfo->verx10 > 125 ||
+          intel_device_info_is_mtl_or_arl(devinfo)) {
+         p.DX10OGLBorderModeforYCRCB = true;
+         p.DX10OGLBorderModeforYCRCBMask = true;
+      }
+      p.RCCRHWOOptimizationDisable =
+         intel_needs_workaround(devinfo, 14024015672);
+      p.RCCRHWOOptimizationDisableMask = true;
+   }
+
+#if GFX_VER >= 20
+   if (intel_device_info_is_bmg_g31(devinfo)) {
+      iris_emit_reg(batch, GENX(CACHE_MODE_0), reg) {
+         reg.MsaaFastClearEnabled = true;
+         reg.MsaaFastClearEnabledMask = true;
+      }
+   }
+#endif /* GFX_VER >= 20 */
+#endif /* GFX_VERx10 >= 125 */
+
+#if GFX_VER >= 30
+   iris_emit_cmd(batch, GENX(STATE_COMPUTE_MODE), cm) {
+      cm.EnableVariableRegisterSizeAllocationMask = 1;
+      cm.EnableVariableRegisterSizeAllocation = !INTEL_DEBUG(DEBUG_NO_VRT);
+   }
+#endif
+
    upload_pixel_hashing_tables(batch);
 
    /* 3DSTATE_DRAWING_RECTANGLE is non-pipelined, so we want to avoid
@@ -1342,7 +1461,7 @@ iris_init_render_context(struct iris_batch *batch)
     * instead include the render target dimensions in the viewport, so
     * viewport extents clipping takes care of pruning stray geometry.
     */
-   iris_emit_cmd(batch, GENX(3DSTATE_DRAWING_RECTANGLE), rect) {
+   iris_emit_cmd(batch, _3DSTATE_DRAWING_RECTANGLE, rect) {
       rect.ClippedDrawingRectangleXMax = UINT16_MAX;
       rect.ClippedDrawingRectangleYMax = UINT16_MAX;
    }
@@ -1376,8 +1495,14 @@ iris_init_render_context(struct iris_batch *batch)
    iris_emit_cmd(batch, GENX(3DSTATE_TASK_CONTROL), foo);
 #endif
 
-   iris_alloc_push_constants(batch);
+#if INTEL_NEEDS_WA_14019857787
+   iris_emit_cmd(batch, GENX(3DSTATE_3D_MODE), p) {
+      p.EnableOOOreadsinRCPB = true;
+      p.EnableOOOreadsinRCPBMask = true;
+   }
+#endif
 
+   iris_alloc_push_constants(batch);
 
 #if GFX_VER >= 12
    init_aux_map_state(batch);
@@ -1425,6 +1550,65 @@ iris_init_compute_context(struct iris_batch *batch)
 #endif
 
 #if GFX_VERx10 >= 125
+   /* Wa_14015782607 - Issue pipe control with HDC_flush and
+    * untyped cache flush set to 1 when CCS has NP state update with
+    * STATE_COMPUTE_MODE.
+    */
+   if (intel_needs_workaround(devinfo, 14015782607))
+      iris_emit_pipe_control_flush(batch, "Wa_14015782607",
+                                   PIPE_CONTROL_CS_STALL |
+                                   PIPE_CONTROL_UNTYPED_DATAPORT_CACHE_FLUSH |
+                                   PIPE_CONTROL_FLUSH_HDC);
+
+   /* Wa_14014427904/22013045878 - We need additional invalidate/flush when
+    * emitting NP state commands with ATS-M in compute mode.
+    */
+   if (intel_device_info_is_atsm(devinfo))
+      iris_emit_pipe_control_flush(batch, "Wa_14014427904/22013045878",
+                                   PIPE_CONTROL_CS_STALL |
+                                   PIPE_CONTROL_STATE_CACHE_INVALIDATE |
+                                   PIPE_CONTROL_CONST_CACHE_INVALIDATE |
+                                   PIPE_CONTROL_UNTYPED_DATAPORT_CACHE_FLUSH |
+                                   PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE |
+                                   PIPE_CONTROL_INSTRUCTION_INVALIDATE |
+                                   PIPE_CONTROL_FLUSH_HDC);
+
+   uint8_t pixel_async_compute_thread_limit, z_pass_async_compute_thread_limit,
+           np_z_async_throttle_settings;
+   intel_compute_engine_async_threads_limit(devinfo, 0, false, false,
+                                            &pixel_async_compute_thread_limit,
+                                            &z_pass_async_compute_thread_limit,
+                                            &np_z_async_throttle_settings);
+   batch->ice->state.pixel_async_compute_thread_limit = pixel_async_compute_thread_limit;
+   batch->ice->state.z_pass_async_compute_thread_limit = z_pass_async_compute_thread_limit;
+   batch->ice->state.np_z_async_throttle_settings = np_z_async_throttle_settings;
+
+   iris_emit_cmd(batch, GENX(STATE_COMPUTE_MODE), cm) {
+#if GFX_VER >= 30
+      cm.EnableVariableRegisterSizeAllocationMask = 1;
+      cm.EnableVariableRegisterSizeAllocation = !INTEL_DEBUG(DEBUG_NO_VRT);
+#endif
+#if GFX_VER >= 20
+      cm.AsyncComputeThreadLimit = pixel_async_compute_thread_limit;
+      cm.ZPassAsyncComputeThreadLimit = z_pass_async_compute_thread_limit;
+      cm.ZAsyncThrottlesettings = np_z_async_throttle_settings;
+      cm.AsyncComputeThreadLimitMask = 0x7;
+      cm.ZPassAsyncComputeThreadLimitMask = 0x7;
+      cm.ZAsyncThrottlesettingsMask = 0x3;
+#else
+      cm.PixelAsyncComputeThreadLimit = pixel_async_compute_thread_limit;
+      cm.ZPassAsyncComputeThreadLimit = z_pass_async_compute_thread_limit;
+      cm.PixelAsyncComputeThreadLimitMask = 0x7;
+      cm.ZPassAsyncComputeThreadLimitMask = 0x7;
+      if (intel_device_info_is_mtl_or_arl(devinfo)) {
+         cm.ZAsyncThrottlesettings = np_z_async_throttle_settings;
+         cm.ZAsyncThrottlesettingsMask = 0x3;
+      }
+#endif
+   }
+#endif
+
+#if GFX_VERx10 >= 125
    iris_emit_cmd(batch, GENX(CFE_STATE), cfe) {
       cfe.MaximumNumberofThreads =
          devinfo->max_cs_threads * devinfo->subslice_total;
@@ -1442,6 +1626,8 @@ iris_init_copy_context(struct iris_batch *batch)
 #if GFX_VER >= 12
    init_aux_map_state(batch);
 #endif
+
+   state_system_mem_fence_address_emit(batch);
 
    iris_batch_sync_region_end(batch);
 }
@@ -1505,7 +1691,7 @@ struct iris_genx_state {
 
    struct {
 #if GFX_VER == 8
-      struct brw_image_param image_param[PIPE_MAX_SHADER_IMAGES];
+      struct isl_image_param image_param[PIPE_MAX_SHADER_IMAGES];
 #endif
    } shaders[MESA_SHADER_STAGES];
 };
@@ -1535,7 +1721,7 @@ struct iris_blend_state {
 
    /** Partial BLEND_STATE */
    uint32_t blend_state[GENX(BLEND_STATE_length) +
-                        BRW_MAX_DRAW_BUFFERS * GENX(BLEND_STATE_ENTRY_length)];
+                        IRIS_MAX_DRAW_BUFFERS * GENX(BLEND_STATE_ENTRY_length)];
 
    bool alpha_to_coverage; /* for shader key */
 
@@ -1548,8 +1734,8 @@ struct iris_blend_state {
    /** Does RT[0] use dual color blending? */
    bool dual_color_blending;
 
-   int ps_dst_blend_factor[BRW_MAX_DRAW_BUFFERS];
-   int ps_dst_alpha_blend_factor[BRW_MAX_DRAW_BUFFERS];
+   int ps_dst_blend_factor[IRIS_MAX_DRAW_BUFFERS];
+   int ps_dst_alpha_blend_factor[IRIS_MAX_DRAW_BUFFERS];
 };
 
 static enum pipe_blendfactor
@@ -1580,13 +1766,13 @@ iris_create_blend_state(struct pipe_context *ctx,
 
    cso->blend_enables = 0;
    cso->color_write_enables = 0;
-   STATIC_ASSERT(BRW_MAX_DRAW_BUFFERS <= 8);
+   STATIC_ASSERT(IRIS_MAX_DRAW_BUFFERS <= 8);
 
    cso->alpha_to_coverage = state->alpha_to_coverage;
 
    bool indep_alpha_blend = false;
 
-   for (int i = 0; i < BRW_MAX_DRAW_BUFFERS; i++) {
+   for (int i = 0; i < IRIS_MAX_DRAW_BUFFERS; i++) {
       const struct pipe_rt_blend_state *rt =
          &state->rt[state->independent_blend_enable ? i : 0];
 
@@ -1635,6 +1821,9 @@ iris_create_blend_state(struct pipe_context *ctx,
          be.WriteDisableGreen = !(rt->colormask & PIPE_MASK_G);
          be.WriteDisableBlue  = !(rt->colormask & PIPE_MASK_B);
          be.WriteDisableAlpha = !(rt->colormask & PIPE_MASK_A);
+#if GFX_VER >= 30
+         be.SimpleFloatBlendEnable = true;
+#endif
       }
       blend_entry += GENX(BLEND_STATE_ENTRY_length);
    }
@@ -1706,7 +1895,7 @@ has_writeable_rt(const struct iris_blend_state *cso_blend,
    unsigned rt_outputs = fs_info->outputs_written >> FRAG_RESULT_DATA0;
 
    if (fs_info->outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))
-      rt_outputs = (1 << BRW_MAX_DRAW_BUFFERS) - 1;
+      rt_outputs = (1 << IRIS_MAX_DRAW_BUFFERS) - 1;
 
    return cso_blend->color_write_enables & rt_outputs;
 }
@@ -1901,11 +2090,9 @@ iris_bind_zsa_state(struct pipe_context *ctx, void *state)
 static bool
 want_pma_fix(struct iris_context *ice)
 {
-   UNUSED struct iris_screen *screen = (void *) ice->ctx.screen;
-   UNUSED const struct intel_device_info *devinfo = screen->devinfo;
-   const struct brw_wm_prog_data *wm_prog_data = (void *)
-      ice->shaders.prog[MESA_SHADER_FRAGMENT]->prog_data;
-   const struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+   const struct iris_fs_data *fs_data =
+      iris_fs_data(ice->shaders.prog[MESA_SHADER_FRAGMENT]);
+   const struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
    const struct iris_depth_stencil_alpha_state *cso_zsa = ice->state.cso_zsa;
    const struct iris_blend_state *cso_blend = ice->state.cso_blend;
 
@@ -1967,21 +2154,20 @@ want_pma_fix(struct iris_context *ice)
     * meaning the PMA signal will already be disabled).
     */
 
-   if (!cso_fb->zsbuf)
+   if (!cso_fb->zsbuf.texture)
       return false;
 
    struct iris_resource *zres, *sres;
-   iris_get_depth_stencil_resources(cso_fb->zsbuf->texture, &zres, &sres);
+   iris_get_depth_stencil_resources(cso_fb->zsbuf.texture, &zres, &sres);
 
    /* 3DSTATE_DEPTH_BUFFER::SURFACE_TYPE != NULL &&
     * 3DSTATE_DEPTH_BUFFER::HIZ Enable &&
     */
-   if (!zres ||
-       !iris_resource_level_has_hiz(devinfo, zres, cso_fb->zsbuf->u.tex.level))
+   if (!zres || zres->aux.usage == ISL_AUX_USAGE_NONE)
       return false;
 
    /* 3DSTATE_WM::EDSC_Mode != EDSC_PREPS */
-   if (wm_prog_data->early_fragment_tests)
+   if (fs_data->early_fragment_tests)
       return false;
 
    /* 3DSTATE_WM::ForceKillPix != ForceOff &&
@@ -1991,7 +2177,7 @@ want_pma_fix(struct iris_context *ice)
     *  3DSTATE_PS_BLEND::AlphaTestEnable ||
     *  3DSTATE_WM_CHROMAKEY::ChromaKeyKillEnable)
     */
-   bool killpixels = wm_prog_data->uses_kill || wm_prog_data->uses_omask ||
+   bool killpixels = fs_data->uses_kill || fs_data->uses_omask ||
                      cso_blend->alpha_to_coverage || cso_zsa->alpha_enabled;
 
    /* The Gfx8 depth PMA equation becomes:
@@ -2015,7 +2201,7 @@ want_pma_fix(struct iris_context *ice)
    if (!cso_zsa->depth_test_enabled)
       return false;
 
-   return wm_prog_data->computed_depth_mode != PSCDEPTH_OFF ||
+   return fs_data->computed_depth_mode != PSCDEPTH_OFF ||
           (killpixels && (cso_zsa->depth_writes_enabled ||
                           (sres && cso_zsa->stencil_writes_enabled)));
 }
@@ -2036,7 +2222,8 @@ genX(update_pma_fix)(struct iris_context *ice,
 
    /* According to the Broadwell PIPE_CONTROL documentation, software should
     * emit a PIPE_CONTROL with the CS Stall and Depth Cache Flush bits set
-    * prior to the LRI.  If stencil buffer writes are enabled, then a Render        * Cache Flush is also necessary.
+    * prior to the LRI.  If stencil buffer writes are enabled, then a Render
+    * Cache Flush is also necessary.
     *
     * The Gfx9 docs say to use a depth stall rather than a command streamer
     * stall.  However, the hardware seems to violently disagree.  A full
@@ -2084,8 +2271,6 @@ struct iris_rasterizer_state {
    bool depth_clip_far; /* for CC_VIEWPORT */
    bool flatshade; /* for shader state */
    bool flatshade_first; /* for stream output */
-   bool clamp_fragment_color; /* for shader state */
-   bool light_twoside; /* for shader state */
    bool rasterizer_discard; /* for 3DSTATE_STREAMOUT and 3DSTATE_CLIP */
    bool half_pixel_center; /* for 3DSTATE_MULTISAMPLE */
    bool line_smooth;
@@ -2148,8 +2333,6 @@ iris_create_rasterizer_state(struct pipe_context *ctx,
    cso->depth_clip_far = state->depth_clip_far;
    cso->flatshade = state->flatshade;
    cso->flatshade_first = state->flatshade_first;
-   cso->clamp_fragment_color = state->clamp_fragment_color;
-   cso->light_twoside = state->light_twoside;
    cso->rasterizer_discard = state->rasterizer_discard;
    cso->half_pixel_center = state->half_pixel_center;
    cso->sprite_coord_mode = state->sprite_coord_mode;
@@ -2302,9 +2485,7 @@ iris_bind_rasterizer_state(struct pipe_context *ctx, void *state)
           cso_changed(clip_halfz))
          ice->state.dirty |= IRIS_DIRTY_CC_VIEWPORT;
 
-      if (cso_changed(sprite_coord_enable) ||
-          cso_changed(sprite_coord_mode) ||
-          cso_changed(light_twoside))
+      if (cso_changed(sprite_coord_enable) || cso_changed(sprite_coord_mode))
          ice->state.dirty |= IRIS_DIRTY_SBE;
 
       if (cso_changed(conservative_rasterization))
@@ -2361,6 +2542,11 @@ fill_sampler_state(uint32_t *sampler_state,
       mag_img_filter = state->min_img_filter;
    }
 
+#if GFX_VER > 8
+   uint32_t reduction_mode =
+      translate_tex_filter_mode(state->reduction_mode);
+#endif
+
    iris_pack_state(GENX(SAMPLER_STATE), sampler_state, samp) {
       samp.TCXAddressControlMode = translate_wrap(state->wrap_s);
       samp.TCYAddressControlMode = translate_wrap(state->wrap_t);
@@ -2371,15 +2557,28 @@ fill_sampler_state(uint32_t *sampler_state,
       samp.MagModeFilter = mag_img_filter;
       samp.MipModeFilter = translate_mip_filter(state->min_mip_filter);
       samp.MaximumAnisotropy = RATIO21;
-
+#if GFX_VER > 8
+      samp.ReductionType = reduction_mode;
+      samp.ReductionTypeEnable =
+         reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE;
+#endif
       if (max_anisotropy >= 2) {
          if (state->min_img_filter == PIPE_TEX_FILTER_LINEAR) {
+#if GFX_VER >= 30
+            samp.MinModeFilter = MAPFILTER_ANISOTROPIC_FAST;
+#else
             samp.MinModeFilter = MAPFILTER_ANISOTROPIC;
+#endif
             samp.AnisotropicAlgorithm = EWAApproximation;
          }
 
-         if (state->mag_img_filter == PIPE_TEX_FILTER_LINEAR)
+         if (state->mag_img_filter == PIPE_TEX_FILTER_LINEAR) {
+#if GFX_VER >= 30
+            samp.MagModeFilter = MAPFILTER_ANISOTROPIC_FAST;
+#else
             samp.MagModeFilter = MAPFILTER_ANISOTROPIC;
+#endif
+         }
 
          samp.MaximumAnisotropy =
             MIN2((max_anisotropy - 2) / 2, RATIO161);
@@ -2418,7 +2617,7 @@ fill_sampler_state(uint32_t *sampler_state,
  * We fill out SAMPLER_STATE (except for the border color pointer), and
  * store that on the CPU.  It doesn't make sense to upload it to a GPU
  * buffer object yet, because 3DSTATE_SAMPLER_STATE_POINTERS requires
- * all bound sampler states to be in contiguous memor.
+ * all bound sampler states to be in contiguous memory.
  */
 static void *
 iris_create_sampler_state(struct pipe_context *ctx,
@@ -2462,12 +2661,11 @@ iris_create_sampler_state(struct pipe_context *ctx,
  */
 static void
 iris_bind_sampler_states(struct pipe_context *ctx,
-                         enum pipe_shader_type p_stage,
+                         mesa_shader_stage stage,
                          unsigned start, unsigned count,
                          void **states)
 {
    struct iris_context *ice = (struct iris_context *) ctx;
-   gl_shader_stage stage = stage_from_pipe(p_stage);
    struct iris_shader_state *shs = &ice->state.shaders[stage];
 
    assert(start + count <= IRIS_MAX_SAMPLERS);
@@ -2493,7 +2691,7 @@ iris_bind_sampler_states(struct pipe_context *ctx,
  * Also fill out the border color state pointers.
  */
 static void
-iris_upload_sampler_states(struct iris_context *ice, gl_shader_stage stage)
+iris_upload_sampler_states(struct iris_context *ice, mesa_shader_stage stage)
 {
    struct iris_screen *screen = (struct iris_screen *) ice->ctx.screen;
    struct iris_compiled_shader *shader = ice->shaders.prog[stage];
@@ -2607,7 +2805,7 @@ fmt_swizzle(const struct iris_format_info *fmt, enum pipe_swizzle swz)
    case PIPE_SWIZZLE_W: return fmt->swizzle.a;
    case PIPE_SWIZZLE_1: return ISL_CHANNEL_SELECT_ONE;
    case PIPE_SWIZZLE_0: return ISL_CHANNEL_SELECT_ZERO;
-   default: unreachable("invalid swizzle");
+   default: UNREACHABLE("invalid swizzle");
    }
 }
 
@@ -2650,6 +2848,7 @@ fill_buffer_surface_state(struct isl_device *isl_dev,
                          .format = format,
                          .swizzle = swizzle,
                          .stride_B = cpp,
+                         .usage = usage,
                          .mocs = iris_mocs(res->bo, isl_dev, usage));
 }
 
@@ -2797,12 +2996,15 @@ fill_surface_state(struct isl_device *isl_dev,
    if (aux_usage != ISL_AUX_USAGE_NONE) {
       f.aux_surf = &res->aux.surf;
       f.aux_usage = aux_usage;
-      f.clear_color = res->aux.clear_color;
+      if (aux_usage == ISL_AUX_USAGE_MC) {
+         f.aux_format = iris_format_for_usage(isl_dev->info,
+                                              res->external_format,
+                                              surf->usage).fmt;
+      } else {
+         f.aux_format = surf->format;
+      }
 
-      if (aux_usage == ISL_AUX_USAGE_MC)
-         f.mc_format = iris_format_for_usage(isl_dev->info,
-                                             res->external_format,
-                                             surf->usage).fmt;
+      f.clear_color = res->aux.clear_color;
 
       if (res->aux.bo)
          f.aux_address = res->aux.bo->address + res->aux.offset;
@@ -2903,9 +3105,18 @@ iris_create_sampler_view(struct pipe_context *ctx,
         isv->res->aux.usage == ISL_AUX_USAGE_FCV_CCS_E) &&
        !isl_format_supports_ccs_e(devinfo, isv->view.format)) {
       aux_usages = 1 << ISL_AUX_USAGE_NONE;
-   } else if (isl_aux_usage_has_hiz(isv->res->aux.usage) &&
-              !iris_sample_with_depth_aux(devinfo, isv->res)) {
-      aux_usages = 1 << ISL_AUX_USAGE_NONE;
+   } else if (isl_aux_usage_has_hiz(isv->res->aux.usage)) {
+      aux_usages = 1 << iris_depth_texture_aux_usage(devinfo, isv->res);
+      if (isv->res->aux.usage != ISL_AUX_USAGE_HIZ_CCS ||
+          devinfo->verx10 < 125) {
+         /* On Gfx12.5+ we can use partial resolves to maintain a
+          * depth surface CCS-compressed while sampling.  We don't
+          * allow NONE though since the full resolves required to
+          * bring the surface to that state appear to be buggy on at
+          * least DG2 and MTL.
+          */
+         aux_usages |= 1 << ISL_AUX_USAGE_NONE;
+      }
    } else {
       aux_usages = 1 << ISL_AUX_USAGE_NONE |
                    1 << isv->res->aux.usage;
@@ -2976,23 +3187,18 @@ iris_sampler_view_destroy(struct pipe_context *ctx,
 }
 
 /**
- * The pipe->create_surface() driver hook.
- *
  * In Gallium nomenclature, "surfaces" are a view of a resource that
  * can be bound as a render target or depth/stencil buffer.
  */
-static struct pipe_surface *
-iris_create_surface(struct pipe_context *ctx,
-                    struct pipe_resource *tex,
-                    const struct pipe_surface *tmpl)
+static bool
+iris_create_surface(struct iris_screen *screen,
+                    const struct pipe_surface *tmpl,
+                    struct iris_surface *surf)
 {
-   struct iris_screen *screen = (struct iris_screen *)ctx->screen;
    const struct intel_device_info *devinfo = screen->devinfo;
 
    isl_surf_usage_flags_t usage = 0;
-   if (tmpl->writable)
-      usage = ISL_SURF_USAGE_STORAGE_BIT;
-   else if (util_format_is_depth_or_stencil(tmpl->format))
+   if (util_format_is_depth_or_stencil(tmpl->format))
       usage = ISL_SURF_USAGE_DEPTH_BIT;
    else
       usage = ISL_SURF_USAGE_RENDER_TARGET_BIT;
@@ -3006,23 +3212,20 @@ iris_create_surface(struct pipe_context *ctx,
        * hasn't had the opportunity yet.  In the meantime, we need to
        * avoid hitting ISL asserts about unsupported formats below.
        */
-      return NULL;
+      return false;
    }
 
-   struct iris_surface *surf = calloc(1, sizeof(struct iris_surface));
+   struct pipe_resource *tex = (struct pipe_resource *) tmpl->texture;
    struct iris_resource *res = (struct iris_resource *) tex;
 
-   if (!surf)
-      return NULL;
-
-   uint32_t array_len = tmpl->u.tex.last_layer - tmpl->u.tex.first_layer + 1;
+   uint32_t array_len = tmpl->last_layer - tmpl->first_layer + 1;
 
    struct isl_view *view = &surf->view;
    *view = (struct isl_view) {
       .format = fmt.fmt,
-      .base_level = tmpl->u.tex.level,
+      .base_level = tmpl->level,
       .levels = 1,
-      .base_array_layer = tmpl->u.tex.first_layer,
+      .base_array_layer = tmpl->first_layer,
       .array_len = array_len,
       .swizzle = ISL_SWIZZLE_IDENTITY,
       .usage = usage,
@@ -3032,9 +3235,9 @@ iris_create_surface(struct pipe_context *ctx,
    struct isl_view *read_view = &surf->read_view;
    *read_view = (struct isl_view) {
       .format = fmt.fmt,
-      .base_level = tmpl->u.tex.level,
+      .base_level = tmpl->level,
       .levels = 1,
-      .base_array_layer = tmpl->u.tex.first_layer,
+      .base_array_layer = tmpl->first_layer,
       .array_len = array_len,
       .swizzle = ISL_SWIZZLE_IDENTITY,
       .usage = ISL_SURF_USAGE_TEXTURE_BIT,
@@ -3082,11 +3285,11 @@ iris_create_surface(struct pipe_context *ctx,
        * have a renderable view format.  We must be attempting to upload
        * blocks of compressed data via an uncompressed view.
        *
-       * In this case, we can assume there are no auxiliary buffers, a single
+       * In this case, we can assume there are no auxiliary surfaces, a single
        * miplevel, and that the resource is single-sampled.  Gallium may try
        * and create an uncompressed view with multiple layers, however.
        */
-      assert(res->aux.usage == ISL_AUX_USAGE_NONE);
+      assert(res->aux.surf.size_B == 0);
       assert(res->surf.samples == 1);
       assert(view->levels == 1);
 
@@ -3110,33 +3313,18 @@ iris_create_surface(struct pipe_context *ctx,
 #endif
 
       if (!ok) {
-         free(surf);
-         return NULL;
+         return false;
       }
    }
 
    surf->clear_color = res->aux.clear_color;
 
-   struct pipe_surface *psurf = &surf->base;
-   pipe_reference_init(&psurf->reference, 1);
-   pipe_resource_reference(&psurf->texture, tex);
-   psurf->context = ctx;
-   psurf->format = tmpl->format;
-   psurf->width = isl_surf.logical_level0_px.width;
-   psurf->height = isl_surf.logical_level0_px.height;
-   psurf->texture = tex;
-   psurf->u.tex.first_layer = tmpl->u.tex.first_layer;
-   psurf->u.tex.last_layer = tmpl->u.tex.last_layer;
-   psurf->u.tex.level = tmpl->u.tex.level;
-
    /* Bail early for depth/stencil - we don't want SURFACE_STATE for them. */
    if (res->surf.usage & (ISL_SURF_USAGE_DEPTH_BIT |
                           ISL_SURF_USAGE_STENCIL_BIT))
-      return psurf;
+      return true;
 
-   /* Fill out a SURFACE_STATE for each possible auxiliary surface mode and
-    * return the pipe_surface.
-    */
+   /* Fill out a SURFACE_STATE for each possible auxiliary surface mode */
    unsigned aux_usages = 0;
 
    if ((res->aux.usage == ISL_AUX_USAGE_CCS_E ||
@@ -3161,12 +3349,12 @@ iris_create_surface(struct pipe_context *ctx,
                        read_surf_tile_x_sa, read_surf_tile_y_sa);
 #endif
 
-   return psurf;
+   return true;
 }
 
 #if GFX_VER < 9
 static void
-fill_default_image_param(struct brw_image_param *param)
+fill_default_image_param(struct isl_image_param *param)
 {
    memset(param, 0, sizeof(*param));
    /* Set the swizzling shifts to all-ones to effectively disable swizzling --
@@ -3178,7 +3366,7 @@ fill_default_image_param(struct brw_image_param *param)
 }
 
 static void
-fill_buffer_image_param(struct brw_image_param *param,
+fill_buffer_image_param(struct isl_image_param *param,
                         enum pipe_format pfmt,
                         unsigned size)
 {
@@ -3199,18 +3387,17 @@ fill_buffer_image_param(struct brw_image_param *param,
  */
 static void
 iris_set_shader_images(struct pipe_context *ctx,
-                       enum pipe_shader_type p_stage,
+                       mesa_shader_stage stage,
                        unsigned start_slot, unsigned count,
                        unsigned unbind_num_trailing_slots,
                        const struct pipe_image_view *p_images)
 {
    struct iris_context *ice = (struct iris_context *) ctx;
    struct iris_screen *screen = (struct iris_screen *)ctx->screen;
-   gl_shader_stage stage = stage_from_pipe(p_stage);
    struct iris_shader_state *shs = &ice->state.shaders[stage];
 #if GFX_VER == 8
    struct iris_genx_state *genx = ice->state.genx;
-   struct brw_image_param *image_params = genx->shaders[stage].image_param;
+   struct isl_image_param *image_params = genx->shaders[stage].image_param;
 #endif
 
    shs->bound_image_views &=
@@ -3324,14 +3511,14 @@ iris_set_shader_images(struct pipe_context *ctx,
       stage == MESA_SHADER_COMPUTE ? IRIS_DIRTY_COMPUTE_RESOLVES_AND_FLUSHES
                                    : IRIS_DIRTY_RENDER_RESOLVES_AND_FLUSHES;
 
-   /* Broadwell also needs brw_image_params re-uploaded */
+   /* Broadwell also needs isl_image_params re-uploaded */
    if (GFX_VER < 9) {
       ice->state.stage_dirty |= IRIS_STAGE_DIRTY_CONSTANTS_VS << stage;
       shs->sysvals_need_upload = true;
    }
 
    if (unbind_num_trailing_slots) {
-      iris_set_shader_images(ctx, p_stage, start_slot + count,
+      iris_set_shader_images(ctx, stage, start_slot + count,
                              unbind_num_trailing_slots, 0, NULL);
    }
 }
@@ -3347,24 +3534,22 @@ is_sampler_view_3d(const struct iris_sampler_view *view)
  */
 static void
 iris_set_sampler_views(struct pipe_context *ctx,
-                       enum pipe_shader_type p_stage,
+                       mesa_shader_stage stage,
                        unsigned start, unsigned count,
                        unsigned unbind_num_trailing_slots,
-                       bool take_ownership,
                        struct pipe_sampler_view **views)
 {
    struct iris_context *ice = (struct iris_context *) ctx;
    UNUSED struct iris_screen *screen = (void *) ctx->screen;
    UNUSED const struct intel_device_info *devinfo = screen->devinfo;
-   gl_shader_stage stage = stage_from_pipe(p_stage);
    struct iris_shader_state *shs = &ice->state.shaders[stage];
    unsigned i;
 
    if (count == 0 && unbind_num_trailing_slots == 0)
       return;
 
-   BITSET_CLEAR_RANGE(shs->bound_sampler_views, start,
-                      start + count + unbind_num_trailing_slots - 1);
+   BITSET_CLEAR_COUNT(shs->bound_sampler_views, start,
+                     count + unbind_num_trailing_slots);
 
    for (i = 0; i < count; i++) {
       struct pipe_sampler_view *pview = views ? views[i] : NULL;
@@ -3378,14 +3563,8 @@ iris_set_sampler_views(struct pipe_context *ctx,
       }
 #endif
 
-      if (take_ownership) {
-         pipe_sampler_view_reference((struct pipe_sampler_view **)
-                                     &shs->textures[start + i], NULL);
-         shs->textures[start + i] = (struct iris_sampler_view *)pview;
-      } else {
-         pipe_sampler_view_reference((struct pipe_sampler_view **)
-                                     &shs->textures[start + i], pview);
-      }
+      pipe_sampler_view_reference((struct pipe_sampler_view **)
+                                    &shs->textures[start + i], pview);
       if (view) {
          view->res->bind_history |= PIPE_BIND_SAMPLER_VIEW;
          view->res->bind_stages |= 1 << stage;
@@ -3405,14 +3584,6 @@ iris_set_sampler_views(struct pipe_context *ctx,
    ice->state.dirty |=
       stage == MESA_SHADER_COMPUTE ? IRIS_DIRTY_COMPUTE_RESOLVES_AND_FLUSHES
                                    : IRIS_DIRTY_RENDER_RESOLVES_AND_FLUSHES;
-}
-
-static void
-iris_set_compute_resources(struct pipe_context *ctx,
-                           unsigned start, unsigned count,
-                           struct pipe_surface **resources)
-{
-   assert(count == 0);
 }
 
 static void
@@ -3471,18 +3642,6 @@ iris_set_patch_vertices(struct pipe_context *ctx, uint8_t patch_vertices)
    struct iris_context *ice = (struct iris_context *) ctx;
 
    ice->state.patch_vertices = patch_vertices;
-}
-
-static void
-iris_surface_destroy(struct pipe_context *ctx, struct pipe_surface *p_surf)
-{
-   struct iris_surface *surf = (void *) p_surf;
-   pipe_resource_reference(&p_surf->texture, NULL);
-   pipe_resource_reference(&surf->surface_state.ref.res, NULL);
-   pipe_resource_reference(&surf->surface_state_read.ref.res, NULL);
-   free(surf->surface_state.cpu);
-   free(surf->surface_state_read.cpu);
-   free(surf);
 }
 
 static void
@@ -3553,11 +3712,11 @@ iris_set_scissor_states(struct pipe_context *ctx,
           * a min > max scissor inside the bounds, which produces the expected
           * no rendering.
           */
-         ice->state.scissors[start_slot + i] = (struct pipe_scissor_state) {
+         ice->state.scissors[start_slot + i] = (struct iris_scissor_state) {
             .minx = 1, .maxx = 0, .miny = 1, .maxy = 0,
          };
       } else {
-         ice->state.scissors[start_slot + i] = (struct pipe_scissor_state) {
+         ice->state.scissors[start_slot + i] = (struct iris_scissor_state) {
             .minx = rects[i].minx,     .miny = rects[i].miny,
             .maxx = rects[i].maxx - 1, .maxy = rects[i].maxy - 1,
          };
@@ -3623,6 +3782,41 @@ iris_set_viewport_states(struct pipe_context *ctx,
 }
 
 /**
+ * Update the iris_framebuffer_state based on the given pipe_framebuffer_state.
+ */
+static void
+iris_framebuffer_init(struct iris_screen *screen,
+                      struct iris_framebuffer_state *fb,
+                      const struct pipe_framebuffer_state *p_fb)
+{
+   assert(p_fb);
+   for (unsigned i = 0; i < p_fb->nr_cbufs; i++) {
+      if (fb->base.cbufs[i].texture && pipe_surface_equal(&fb->base.cbufs[i], &p_fb->cbufs[i]))
+         continue;
+
+      /* Unbind any previous attachements */
+      if (fb->base.cbufs[i].texture)
+         iris_surface_destroy(&fb->i_cbufs[i]);
+
+      /* Don't create surface for this one. */
+      if (!p_fb->cbufs[i].texture)
+         continue;
+
+      /* Bind new attachements */
+      ASSERTED bool ok =
+         iris_create_surface(screen, &p_fb->cbufs[i], &fb->i_cbufs[i]);
+      assert(ok);
+   }
+
+   /* Unbind any trailing attachements*/
+   for (unsigned i = p_fb->nr_cbufs; i < PIPE_MAX_COLOR_BUFS; i++) {
+      if (fb->base.cbufs[i].texture)
+         iris_surface_destroy(&fb->i_cbufs[i]);
+   }
+   util_copy_framebuffer_state(&fb->base, p_fb);
+}
+
+/**
  * The pipe->set_framebuffer_state() driver hook.
  *
  * Sets the current draw FBO, including color render targets, depth,
@@ -3636,18 +3830,24 @@ iris_set_framebuffer_state(struct pipe_context *ctx,
    struct iris_screen *screen = (struct iris_screen *)ctx->screen;
    const struct intel_device_info *devinfo = screen->devinfo;
    struct isl_device *isl_dev = &screen->isl_dev;
-   struct pipe_framebuffer_state *cso = &ice->state.framebuffer;
+   struct pipe_framebuffer_state *cso = &ice->state.framebuffer.base;
    struct iris_resource *zres;
    struct iris_resource *stencil_res;
+   struct iris_resource *new_res = NULL;
+   struct pipe_box new_render_area;
 
    unsigned samples = util_framebuffer_get_num_samples(state);
    unsigned layers = util_framebuffer_get_num_layers(state);
+
+   /* multiview not supported */
+   assert(!state->viewmask);
 
    if (cso->samples != samples) {
       ice->state.dirty |= IRIS_DIRTY_MULTISAMPLE;
 
       /* We need to toggle 3DSTATE_PS::32 Pixel Dispatch Enable */
-      if (GFX_VER >= 9 && (cso->samples == 16 || samples == 16))
+      if (GFX_VER >= 9 && GFX_VER < 30 &&
+          (cso->samples == 16 || samples == 16))
          ice->state.stage_dirty |= IRIS_STAGE_DIRTY_FS;
 
       /* We may need to emit blend state for Wa_14018912822. */
@@ -3666,19 +3866,34 @@ iris_set_framebuffer_state(struct pipe_context *ctx,
       ice->state.dirty |= IRIS_DIRTY_CLIP;
    }
 
-   if (cso->width != state->width || cso->height != state->height) {
-      ice->state.dirty |= IRIS_DIRTY_SF_CL_VIEWPORT;
+   if (state->nr_cbufs > 0)
+      new_res = (struct iris_resource *)state->cbufs[0].texture;
+
+   if (new_res && new_res->use_damage) {
+      new_render_area = new_res->damage;
+   } else {
+      new_render_area.x = 0;
+      new_render_area.y = 0;
+      new_render_area.z = 0;
+      new_render_area.width = state->width;
+      new_render_area.height = state->height;
+      new_render_area.depth = 0;
    }
 
-   if (cso->zsbuf || state->zsbuf) {
+   if (memcmp(&ice->state.render_area, &new_render_area, sizeof(new_render_area))) {
+      ice->state.dirty |= IRIS_DIRTY_SF_CL_VIEWPORT;
+      ice->state.render_area = new_render_area;
+   }
+
+   if (cso->zsbuf.texture || state->zsbuf.texture) {
       ice->state.dirty |= IRIS_DIRTY_DEPTH_BUFFER;
    }
 
    bool has_integer_rt = false;
    for (unsigned i = 0; i < state->nr_cbufs; i++) {
-      if (state->cbufs[i]) {
+      if (state->cbufs[i].texture) {
          enum isl_format ifmt =
-            isl_format_for_pipe_format(state->cbufs[i]->format);
+            isl_format_for_pipe_format(state->cbufs[i].format);
          has_integer_rt |= isl_format_has_int_channel(ifmt);
       }
    }
@@ -3689,7 +3904,7 @@ iris_set_framebuffer_state(struct pipe_context *ctx,
       ice->state.dirty |= IRIS_DIRTY_RASTER;
    }
 
-   util_copy_framebuffer_state(cso, state);
+   iris_framebuffer_init((struct iris_screen *)ctx->screen, &ice->state.framebuffer, state);
    cso->samples = samples;
    cso->layers = layers;
 
@@ -3710,14 +3925,14 @@ iris_set_framebuffer_state(struct pipe_context *ctx,
       .mocs = iris_mocs(NULL, isl_dev, ISL_SURF_USAGE_DEPTH_BIT),
    };
 
-   if (cso->zsbuf) {
-      iris_get_depth_stencil_resources(cso->zsbuf->texture, &zres,
+   if (cso->zsbuf.texture) {
+      iris_get_depth_stencil_resources(cso->zsbuf.texture, &zres,
                                        &stencil_res);
 
-      view.base_level = cso->zsbuf->u.tex.level;
-      view.base_array_layer = cso->zsbuf->u.tex.first_layer;
+      view.base_level = cso->zsbuf.level;
+      view.base_array_layer = cso->zsbuf.first_layer;
       view.array_len =
-         cso->zsbuf->u.tex.last_layer - cso->zsbuf->u.tex.first_layer + 1;
+         cso->zsbuf.last_layer - cso->zsbuf.first_layer + 1;
 
       if (zres) {
          view.usage |= ISL_SURF_USAGE_DEPTH_BIT;
@@ -3728,7 +3943,7 @@ iris_set_framebuffer_state(struct pipe_context *ctx,
 
          view.format = zres->surf.format;
 
-         if (iris_resource_level_has_hiz(devinfo, zres, view.base_level)) {
+         if (zres->aux.usage != ISL_AUX_USAGE_NONE) {
             info.hiz_usage = zres->aux.usage;
             info.hiz_surf = &zres->aux.surf;
             info.hiz_address = zres->aux.bo->address + zres->aux.offset;
@@ -3784,12 +3999,10 @@ iris_set_framebuffer_state(struct pipe_context *ctx,
  */
 static void
 iris_set_constant_buffer(struct pipe_context *ctx,
-                         enum pipe_shader_type p_stage, unsigned index,
-                         bool take_ownership,
+                         mesa_shader_stage stage, unsigned index,
                          const struct pipe_constant_buffer *input)
 {
    struct iris_context *ice = (struct iris_context *) ctx;
-   gl_shader_stage stage = stage_from_pipe(p_stage);
    struct iris_shader_state *shs = &ice->state.shaders[stage];
    struct pipe_shader_buffer *cbuf = &shs->constbuf[index];
 
@@ -3802,12 +4015,12 @@ iris_set_constant_buffer(struct pipe_context *ctx,
       if (input->user_buffer) {
          void *map = NULL;
          pipe_resource_reference(&cbuf->buffer, NULL);
-         u_upload_alloc(ice->ctx.const_uploader, 0, input->buffer_size, 64,
+         u_upload_alloc_ref(ice->ctx.const_uploader, 0, input->buffer_size, 64,
                         &cbuf->buffer_offset, &cbuf->buffer, (void **) &map);
 
          if (!cbuf->buffer) {
             /* Allocation was unsuccessful - just unbind */
-            iris_set_constant_buffer(ctx, p_stage, index, false, NULL);
+            iris_set_constant_buffer(ctx, stage, index, NULL);
             return;
          }
 
@@ -3820,12 +4033,7 @@ iris_set_constant_buffer(struct pipe_context *ctx,
             shs->dirty_cbufs |= 1u << index;
          }
 
-         if (take_ownership) {
-            pipe_resource_reference(&cbuf->buffer, NULL);
-            cbuf->buffer = input->buffer;
-         } else {
-            pipe_resource_reference(&cbuf->buffer, input->buffer);
-         }
+         pipe_resource_reference(&cbuf->buffer, input->buffer);
 
          cbuf->buffer_offset = input->buffer_offset;
       }
@@ -3847,56 +4055,56 @@ iris_set_constant_buffer(struct pipe_context *ctx,
 
 static void
 upload_sysvals(struct iris_context *ice,
-               gl_shader_stage stage,
+               mesa_shader_stage stage,
                const struct pipe_grid_info *grid)
 {
    UNUSED struct iris_genx_state *genx = ice->state.genx;
    struct iris_shader_state *shs = &ice->state.shaders[stage];
 
    struct iris_compiled_shader *shader = ice->shaders.prog[stage];
-   if (!shader || (shader->num_system_values == 0 &&
-                   shader->kernel_input_size == 0))
+   if (!shader || shader->num_system_values == 0)
       return;
 
    assert(shader->num_cbufs > 0);
 
    unsigned sysval_cbuf_index = shader->num_cbufs - 1;
    struct pipe_shader_buffer *cbuf = &shs->constbuf[sysval_cbuf_index];
-   unsigned system_values_start =
-      ALIGN(shader->kernel_input_size, sizeof(uint32_t));
-   unsigned upload_size = system_values_start +
-                          shader->num_system_values * sizeof(uint32_t);
+   unsigned upload_size = shader->num_system_values * sizeof(uint32_t);
    void *map = NULL;
 
    assert(sysval_cbuf_index < PIPE_MAX_CONSTANT_BUFFERS);
-   u_upload_alloc(ice->ctx.const_uploader, 0, upload_size, 64,
+   u_upload_alloc_ref(ice->ctx.const_uploader, 0, upload_size, 64,
                   &cbuf->buffer_offset, &cbuf->buffer, &map);
 
-   if (shader->kernel_input_size > 0)
-      memcpy(map, grid->input, shader->kernel_input_size);
-
-   uint32_t *sysval_map = map + system_values_start;
+   uint32_t *sysval_map = map;
    for (int i = 0; i < shader->num_system_values; i++) {
       uint32_t sysval = shader->system_values[i];
       uint32_t value = 0;
 
-      if (BRW_PARAM_DOMAIN(sysval) == BRW_PARAM_DOMAIN_IMAGE) {
+      switch (sysval) {
 #if GFX_VER == 8
-         unsigned img = BRW_PARAM_IMAGE_IDX(sysval);
-         unsigned offset = BRW_PARAM_IMAGE_OFFSET(sysval);
-         struct brw_image_param *param =
+      case IRIS_SYSVAL_IMAGE_START ... IRIS_SYSVAL_IMAGE_LAST: {
+         unsigned dw_per_img = 4 * ISL_IMAGE_PARAM_SIZE;
+         unsigned img = (sysval - IRIS_SYSVAL_IMAGE_START) / dw_per_img;
+         unsigned offset = (sysval - IRIS_SYSVAL_IMAGE_START) % dw_per_img;
+         struct isl_image_param *param =
             &genx->shaders[stage].image_param[img];
 
-         assert(offset < sizeof(struct brw_image_param));
+         assert(offset < sizeof(struct isl_image_param));
          value = ((uint32_t *) param)[offset];
+         break;
+      }
 #endif
-      } else if (sysval == BRW_PARAM_BUILTIN_ZERO) {
+      case IRIS_SYSVAL_ZERO:
          value = 0;
-      } else if (BRW_PARAM_BUILTIN_IS_CLIP_PLANE(sysval)) {
-         int plane = BRW_PARAM_BUILTIN_CLIP_PLANE_IDX(sysval);
-         int comp  = BRW_PARAM_BUILTIN_CLIP_PLANE_COMP(sysval);
+         break;
+      case IRIS_SYSVAL_CLIP_PLANE_START ... IRIS_SYSVAL_CLIP_PLANE_LAST: {
+         const int plane = (sysval - IRIS_SYSVAL_CLIP_PLANE_START) / 4;
+         const int comp  = (sysval - IRIS_SYSVAL_CLIP_PLANE_START) % 4;
          value = fui(ice->state.clip_planes.ucp[plane][comp]);
-      } else if (sysval == BRW_PARAM_BUILTIN_PATCH_VERTICES_IN) {
+         break;
+      }
+      case IRIS_SYSVAL_PATCH_VERTICES_IN:
          if (stage == MESA_SHADER_TESS_CTRL) {
             value = ice->state.vertices_per_patch;
          } else {
@@ -3908,22 +4116,27 @@ upload_sysvals(struct iris_context *ice,
             else
                value = ice->state.vertices_per_patch;
          }
-      } else if (sysval >= BRW_PARAM_BUILTIN_TESS_LEVEL_OUTER_X &&
-                 sysval <= BRW_PARAM_BUILTIN_TESS_LEVEL_OUTER_W) {
-         unsigned i = sysval - BRW_PARAM_BUILTIN_TESS_LEVEL_OUTER_X;
+         break;
+      case IRIS_SYSVAL_TESS_LEVEL_OUTER_X ... IRIS_SYSVAL_TESS_LEVEL_OUTER_W: {
+         unsigned i = sysval - IRIS_SYSVAL_TESS_LEVEL_OUTER_X;
          value = fui(ice->state.default_outer_level[i]);
-      } else if (sysval == BRW_PARAM_BUILTIN_TESS_LEVEL_INNER_X) {
-         value = fui(ice->state.default_inner_level[0]);
-      } else if (sysval == BRW_PARAM_BUILTIN_TESS_LEVEL_INNER_Y) {
-         value = fui(ice->state.default_inner_level[1]);
-      } else if (sysval >= BRW_PARAM_BUILTIN_WORK_GROUP_SIZE_X &&
-                 sysval <= BRW_PARAM_BUILTIN_WORK_GROUP_SIZE_Z) {
-         unsigned i = sysval - BRW_PARAM_BUILTIN_WORK_GROUP_SIZE_X;
+         break;
+      }
+      case IRIS_SYSVAL_TESS_LEVEL_INNER_X ... IRIS_SYSVAL_TESS_LEVEL_INNER_Y: {
+         unsigned i = sysval - IRIS_SYSVAL_TESS_LEVEL_INNER_X;
+         value = fui(ice->state.default_inner_level[i]);
+         break;
+      }
+      case IRIS_SYSVAL_WORK_GROUP_SIZE_X ... IRIS_SYSVAL_WORK_GROUP_SIZE_Z: {
+         unsigned i = sysval - IRIS_SYSVAL_WORK_GROUP_SIZE_X;
          value = ice->state.last_block[i];
-      } else if (sysval == BRW_PARAM_BUILTIN_WORK_DIM) {
+         break;
+      }
+      case IRIS_SYSVAL_WORK_DIM:
          value = grid->work_dim;
-      } else {
-         assert(!"unhandled system value");
+         break;
+      default:
+         UNREACHABLE("unhandled system value");
       }
 
       *sysval_map++ = value;
@@ -3945,13 +4158,12 @@ upload_sysvals(struct iris_context *ice,
  */
 static void
 iris_set_shader_buffers(struct pipe_context *ctx,
-                        enum pipe_shader_type p_stage,
+                        mesa_shader_stage stage,
                         unsigned start_slot, unsigned count,
                         const struct pipe_shader_buffer *buffers,
                         unsigned writable_bitmask)
 {
    struct iris_context *ice = (struct iris_context *) ctx;
-   gl_shader_stage stage = stage_from_pipe(p_stage);
    struct iris_shader_state *shs = &ice->state.shaders[stage];
 
    unsigned modified_bits = u_bit_consecutive(start_slot, count);
@@ -4008,16 +4220,14 @@ iris_delete_state(struct pipe_context *ctx, void *state)
 static void
 iris_set_vertex_buffers(struct pipe_context *ctx,
                         unsigned count,
-                        unsigned unbind_num_trailing_slots,
-                        bool take_ownership,
                         const struct pipe_vertex_buffer *buffers)
 {
    struct iris_context *ice = (struct iris_context *) ctx;
    struct iris_screen *screen = (struct iris_screen *)ctx->screen;
    struct iris_genx_state *genx = ice->state.genx;
 
-   ice->state.bound_vertex_buffers &=
-      ~u_bit_consecutive64(0, count + unbind_num_trailing_slots);
+   unsigned last_count = util_last_bit64(ice->state.bound_vertex_buffers);
+   ice->state.bound_vertex_buffers = 0;
 
    for (unsigned i = 0; i < count; i++) {
       const struct pipe_vertex_buffer *buffer = buffers ? &buffers[i] : NULL;
@@ -4036,12 +4246,8 @@ iris_set_vertex_buffers(struct pipe_context *ctx,
           state->resource != buffer->buffer.resource)
          ice->state.dirty |= IRIS_DIRTY_VERTEX_BUFFER_FLUSHES;
 
-      if (take_ownership) {
-         pipe_resource_reference(&state->resource, NULL);
-         state->resource = buffer->buffer.resource;
-      } else {
-         pipe_resource_reference(&state->resource, buffer->buffer.resource);
-      }
+      pipe_resource_reference(&state->resource, buffer->buffer.resource);
+
       struct iris_resource *res = (void *) state->resource;
 
       state->offset = (int) buffer->buffer_offset;
@@ -4072,9 +4278,9 @@ iris_set_vertex_buffers(struct pipe_context *ctx,
       }
    }
 
-   for (unsigned i = 0; i < unbind_num_trailing_slots; i++) {
+   for (unsigned i = count; i < last_count; i++) {
       struct iris_vertex_buffer_state *state =
-         &genx->vertex_buffers[count + i];
+         &genx->vertex_buffers[i];
 
       pipe_resource_reference(&state->resource, NULL);
    }
@@ -4292,7 +4498,8 @@ static void
 iris_set_stream_output_targets(struct pipe_context *ctx,
                                unsigned num_targets,
                                struct pipe_stream_output_target **targets,
-                               const unsigned *offsets)
+                               const unsigned *offsets,
+                               enum mesa_prim output_prim)
 {
    struct iris_context *ice = (struct iris_context *) ctx;
    struct iris_genx_state *genx = ice->state.genx;
@@ -4415,7 +4622,7 @@ iris_set_stream_output_targets(struct pipe_context *ctx,
  */
 static uint32_t *
 iris_create_so_decl_list(const struct pipe_stream_output_info *info,
-                         const struct brw_vue_map *vue_map)
+                         const struct intel_vue_map *vue_map)
 {
    struct GENX(SO_DECL) so_decl[PIPE_MAX_VERTEX_STREAMS][128];
    int buffer_mask[PIPE_MAX_VERTEX_STREAMS] = {0, 0, 0, 0};
@@ -4528,91 +4735,53 @@ iris_create_so_decl_list(const struct pipe_stream_output_info *info,
 }
 
 static void
-iris_compute_sbe_urb_read_interval(uint64_t fs_input_slots,
-                                   const struct brw_vue_map *last_vue_map,
-                                   bool two_sided_color,
+iris_compute_sbe_urb_read_interval(struct iris_compiled_shader *fs_shader,
+                                   const struct intel_vue_map *last_vue_map,
                                    unsigned *out_offset,
                                    unsigned *out_length)
 {
-   /* The compiler computes the first URB slot without considering COL/BFC
-    * swizzling (because it doesn't know whether it's enabled), so we need
-    * to do that here too.  This may result in a smaller offset, which
-    * should be safe.
-    */
+#if GFX_VER >= 9
+   uint32_t num_varyings, primid_offset, flat_inputs;
+   brw_compute_sbe_per_vertex_urb_read(last_vue_map,
+                                       false /* mesh */,
+                                       false /* per_primitive_remapping */,
+                                       brw_fs_prog_data(fs_shader->brw_prog_data),
+                                       out_offset, out_length, &num_varyings,
+                                       &primid_offset, &flat_inputs);
+#else
+   const struct iris_fs_data *fs_data = iris_fs_data(fs_shader);
    const unsigned first_slot =
-      brw_compute_first_urb_slot_required(fs_input_slots, last_vue_map);
+      elk_compute_first_urb_slot_required(fs_data->inputs, last_vue_map);
 
    /* This becomes the URB read offset (counted in pairs of slots). */
    assert(first_slot % 2 == 0);
    *out_offset = first_slot / 2;
 
-   /* We need to adjust the inputs read to account for front/back color
-    * swizzling, as it can make the URB length longer.
-    */
-   for (int c = 0; c <= 1; c++) {
-      if (fs_input_slots & (VARYING_BIT_COL0 << c)) {
-         /* If two sided color is enabled, the fragment shader's gl_Color
-          * (COL0) input comes from either the gl_FrontColor (COL0) or
-          * gl_BackColor (BFC0) input varyings.  Mark BFC as used, too.
-          */
-         if (two_sided_color)
-            fs_input_slots |= (VARYING_BIT_BFC0 << c);
-
-         /* If front color isn't written, we opt to give them back color
-          * instead of an undefined value.  Switch from COL to BFC.
-          */
-         if (last_vue_map->varying_to_slot[VARYING_SLOT_COL0 + c] == -1) {
-            fs_input_slots &= ~(VARYING_BIT_COL0 << c);
-            fs_input_slots |= (VARYING_BIT_BFC0 << c);
-         }
-      }
+   int last_slot = first_slot;
+   u_foreach_bit64(v, fs_data->inputs) {
+      last_slot = MAX2(last_slot, last_vue_map->varying_to_slot[v]);
    }
 
-   /* Compute the minimum URB Read Length necessary for the FS inputs.
-    *
-    * From the Sandy Bridge PRM, Volume 2, Part 1, documentation for
-    * 3DSTATE_SF DWord 1 bits 15:11, "Vertex URB Entry Read Length":
-    *
-    * "This field should be set to the minimum length required to read the
-    *  maximum source attribute.  The maximum source attribute is indicated
-    *  by the maximum value of the enabled Attribute # Source Attribute if
-    *  Attribute Swizzle Enable is set, Number of Output Attributes-1 if
-    *  enable is not set.
-    *  read_length = ceiling((max_source_attr + 1) / 2)
-    *
-    *  [errata] Corruption/Hang possible if length programmed larger than
-    *  recommended"
-    *
-    * Similar text exists for Ivy Bridge.
-    *
-    * We find the last URB slot that's actually read by the FS.
-    */
-   unsigned last_read_slot = last_vue_map->num_slots - 1;
-   while (last_read_slot > first_slot && !(fs_input_slots &
-          (1ull << last_vue_map->slot_to_varying[last_read_slot])))
-      --last_read_slot;
-
    /* The URB read length is the difference of the two, counted in pairs. */
-   *out_length = DIV_ROUND_UP(last_read_slot - first_slot + 1, 2);
+   *out_length = DIV_ROUND_UP(last_slot - first_slot + 1, 2);
+#endif
 }
 
 static void
 iris_emit_sbe_swiz(struct iris_batch *batch,
                    const struct iris_context *ice,
-                   const struct brw_vue_map *vue_map,
-                   unsigned urb_read_offset,
-                   unsigned sprite_coord_enables)
+                   const struct intel_vue_map *vue_map,
+                   unsigned urb_read_offset)
 {
    struct GENX(SF_OUTPUT_ATTRIBUTE_DETAIL) attr_overrides[16] = {};
-   const struct brw_wm_prog_data *wm_prog_data = (void *)
-      ice->shaders.prog[MESA_SHADER_FRAGMENT]->prog_data;
-   const struct iris_rasterizer_state *cso_rast = ice->state.cso_rast;
+   const struct iris_fs_data *fs_data =
+      iris_fs_data(ice->shaders.prog[MESA_SHADER_FRAGMENT]);
 
    /* XXX: this should be generated when putting programs in place */
 
-   for (uint8_t idx = 0; idx < wm_prog_data->urb_setup_attribs_count; idx++) {
-      const uint8_t fs_attr = wm_prog_data->urb_setup_attribs[idx];
-      const int input_index = wm_prog_data->urb_setup[fs_attr];
+   for (uint8_t idx = 0; idx < fs_data->urb_setup_attribs_count; idx++) {
+      const uint8_t fs_attr = fs_data->urb_setup_attribs[idx];
+      const int input_index = fs_data->urb_setup[fs_attr];
       if (input_index < 0 || input_index >= 16)
          continue;
 
@@ -4620,65 +4789,15 @@ iris_emit_sbe_swiz(struct iris_batch *batch,
          &attr_overrides[input_index];
       int slot = vue_map->varying_to_slot[fs_attr];
 
-      /* Viewport and Layer are stored in the VUE header.  We need to override
-       * them to zero if earlier stages didn't write them, as GL requires that
-       * they read back as zero when not explicitly set.
-       */
-      switch (fs_attr) {
-      case VARYING_SLOT_VIEWPORT:
-      case VARYING_SLOT_LAYER:
-         attr->ComponentOverrideX = true;
-         attr->ComponentOverrideW = true;
-         attr->ConstantSource = CONST_0000;
-
-         if (!(vue_map->slots_valid & VARYING_BIT_LAYER))
-            attr->ComponentOverrideY = true;
-         if (!(vue_map->slots_valid & VARYING_BIT_VIEWPORT))
-            attr->ComponentOverrideZ = true;
+      if (slot == -1)
          continue;
-
-      default:
-         break;
-      }
-
-      if (sprite_coord_enables & (1 << input_index))
-         continue;
-
-      /* If there was only a back color written but not front, use back
-       * as the color instead of undefined.
-       */
-      if (slot == -1 && fs_attr == VARYING_SLOT_COL0)
-         slot = vue_map->varying_to_slot[VARYING_SLOT_BFC0];
-      if (slot == -1 && fs_attr == VARYING_SLOT_COL1)
-         slot = vue_map->varying_to_slot[VARYING_SLOT_BFC1];
-
-      /* Not written by the previous stage - undefined. */
-      if (slot == -1) {
-         attr->ComponentOverrideX = true;
-         attr->ComponentOverrideY = true;
-         attr->ComponentOverrideZ = true;
-         attr->ComponentOverrideW = true;
-         attr->ConstantSource = CONST_0001_FLOAT;
-         continue;
-      }
 
       /* Compute the location of the attribute relative to the read offset,
        * which is counted in 256-bit increments (two 128-bit VUE slots).
        */
-      const int source_attr = slot - 2 * urb_read_offset;
+      const int source_attr = slot - 2 * (int) urb_read_offset;
       assert(source_attr >= 0 && source_attr <= 32);
       attr->SourceAttribute = source_attr;
-
-      /* If we are doing two-sided color, and the VUE slot following this one
-       * represents a back-facing color, then we need to instruct the SF unit
-       * to do back-facing swizzling.
-       */
-      if (cso_rast->light_twoside &&
-          ((vue_map->slot_to_varying[slot] == VARYING_SLOT_COL0 &&
-            vue_map->slot_to_varying[slot+1] == VARYING_SLOT_BFC0) ||
-           (vue_map->slot_to_varying[slot] == VARYING_SLOT_COL1 &&
-            vue_map->slot_to_varying[slot+1] == VARYING_SLOT_BFC1)))
-         attr->SwizzleSelect = INPUTATTR_FACING;
    }
 
    iris_emit_cmd(batch, GENX(3DSTATE_SBE_SWIZ), sbes) {
@@ -4697,31 +4816,31 @@ iris_is_drawing_points(const struct iris_context *ice)
    }
 
    if (ice->shaders.prog[MESA_SHADER_GEOMETRY]) {
-      const struct brw_gs_prog_data *gs_prog_data =
-         (void *) ice->shaders.prog[MESA_SHADER_GEOMETRY]->prog_data;
-      return gs_prog_data->output_topology == _3DPRIM_POINTLIST;
+      const struct iris_gs_data *gs_data =
+         iris_gs_data(ice->shaders.prog[MESA_SHADER_GEOMETRY]);
+      return gs_data->output_topology == _3DPRIM_POINTLIST;
    } else if (ice->shaders.prog[MESA_SHADER_TESS_EVAL]) {
-      const struct brw_tes_prog_data *tes_data =
-         (void *) ice->shaders.prog[MESA_SHADER_TESS_EVAL]->prog_data;
-      return tes_data->output_topology == BRW_TESS_OUTPUT_TOPOLOGY_POINT;
+      const struct iris_tes_data *tes_data =
+         iris_tes_data(ice->shaders.prog[MESA_SHADER_TESS_EVAL]);
+      return tes_data->output_topology == INTEL_TESS_OUTPUT_TOPOLOGY_POINT;
    } else {
       return ice->state.prim_mode == MESA_PRIM_POINTS;
    }
 }
 
 static unsigned
-iris_calculate_point_sprite_overrides(const struct brw_wm_prog_data *prog_data,
+iris_calculate_point_sprite_overrides(const struct iris_fs_data *fs_data,
                                       const struct iris_rasterizer_state *cso)
 {
    unsigned overrides = 0;
 
-   if (prog_data->urb_setup[VARYING_SLOT_PNTC] != -1)
-      overrides |= 1 << prog_data->urb_setup[VARYING_SLOT_PNTC];
+   if (fs_data->urb_setup[VARYING_SLOT_PNTC] != -1)
+      overrides |= 1 << fs_data->urb_setup[VARYING_SLOT_PNTC];
 
    for (int i = 0; i < 8; i++) {
       if ((cso->sprite_coord_enable & (1 << i)) &&
-          prog_data->urb_setup[VARYING_SLOT_TEX0 + i] != -1)
-         overrides |= 1 << prog_data->urb_setup[VARYING_SLOT_TEX0 + i];
+          fs_data->urb_setup[VARYING_SLOT_TEX0 + i] != -1)
+         overrides |= 1 << fs_data->urb_setup[VARYING_SLOT_TEX0 + i];
    }
 
    return overrides;
@@ -4731,30 +4850,29 @@ static void
 iris_emit_sbe(struct iris_batch *batch, const struct iris_context *ice)
 {
    const struct iris_rasterizer_state *cso_rast = ice->state.cso_rast;
-   const struct brw_wm_prog_data *wm_prog_data = (void *)
-      ice->shaders.prog[MESA_SHADER_FRAGMENT]->prog_data;
-   const struct brw_vue_map *last_vue_map =
-      &brw_vue_prog_data(ice->shaders.last_vue_shader->prog_data)->vue_map;
+   const struct iris_fs_data *fs_data =
+      iris_fs_data(ice->shaders.prog[MESA_SHADER_FRAGMENT]);
+   const struct intel_vue_map *last_vue_map =
+      &iris_vue_data(ice->shaders.last_vue_shader)->vue_map;
 
    unsigned urb_read_offset, urb_read_length;
-   iris_compute_sbe_urb_read_interval(wm_prog_data->inputs,
+   iris_compute_sbe_urb_read_interval(ice->shaders.prog[MESA_SHADER_FRAGMENT],
                                       last_vue_map,
-                                      cso_rast->light_twoside,
                                       &urb_read_offset, &urb_read_length);
 
    unsigned sprite_coord_overrides =
       iris_is_drawing_points(ice) ?
-      iris_calculate_point_sprite_overrides(wm_prog_data, cso_rast) : 0;
+      iris_calculate_point_sprite_overrides(fs_data, cso_rast) : 0;
 
    iris_emit_cmd(batch, GENX(3DSTATE_SBE), sbe) {
       sbe.AttributeSwizzleEnable = true;
-      sbe.NumberofSFOutputAttributes = wm_prog_data->num_varying_inputs;
+      sbe.NumberofSFOutputAttributes = fs_data->num_varying_inputs;
       sbe.PointSpriteTextureCoordinateOrigin = cso_rast->sprite_coord_mode;
       sbe.VertexURBEntryReadOffset = urb_read_offset;
       sbe.VertexURBEntryReadLength = urb_read_length;
       sbe.ForceVertexURBEntryReadOffset = true;
       sbe.ForceVertexURBEntryReadLength = true;
-      sbe.ConstantInterpolationEnable = wm_prog_data->flat_inputs;
+      sbe.ConstantInterpolationEnable = fs_data->flat_inputs;
       sbe.PointSpriteTextureCoordinateEnable = sprite_coord_overrides;
 #if GFX_VER >= 9
       for (int i = 0; i < 32; i++) {
@@ -4765,10 +4883,10 @@ iris_emit_sbe(struct iris_batch *batch, const struct iris_context *ice)
       /* Ask the hardware to supply PrimitiveID if the fragment shader
        * reads it but a previous stage didn't write one.
        */
-      if ((wm_prog_data->inputs & VARYING_BIT_PRIMITIVE_ID) &&
+      if ((fs_data->inputs & VARYING_BIT_PRIMITIVE_ID) &&
           last_vue_map->varying_to_slot[VARYING_SLOT_PRIMITIVE_ID] == -1) {
          sbe.PrimitiveIDOverrideAttributeSelect =
-            wm_prog_data->urb_setup[VARYING_SLOT_PRIMITIVE_ID];
+            fs_data->urb_setup[VARYING_SLOT_PRIMITIVE_ID];
          sbe.PrimitiveIDOverrideComponentX = true;
          sbe.PrimitiveIDOverrideComponentY = true;
          sbe.PrimitiveIDOverrideComponentZ = true;
@@ -4776,8 +4894,7 @@ iris_emit_sbe(struct iris_batch *batch, const struct iris_context *ice)
       }
    }
 
-   iris_emit_sbe_swiz(batch, ice, last_vue_map, urb_read_offset,
-                      sprite_coord_overrides);
+   iris_emit_sbe_swiz(batch, ice, last_vue_map, urb_read_offset);
 }
 
 /* ------------------------------------------------------------------- */
@@ -4788,7 +4905,7 @@ iris_emit_sbe(struct iris_batch *batch, const struct iris_context *ice)
 static void
 iris_populate_vs_key(const struct iris_context *ice,
                      const struct shader_info *info,
-                     gl_shader_stage last_stage,
+                     mesa_shader_stage last_stage,
                      struct iris_vs_prog_key *key)
 {
    const struct iris_rasterizer_state *cso_rast = ice->state.cso_rast;
@@ -4814,7 +4931,7 @@ iris_populate_tcs_key(const struct iris_context *ice,
 static void
 iris_populate_tes_key(const struct iris_context *ice,
                       const struct shader_info *info,
-                      gl_shader_stage last_stage,
+                      mesa_shader_stage last_stage,
                       struct iris_tes_prog_key *key)
 {
    const struct iris_rasterizer_state *cso_rast = ice->state.cso_rast;
@@ -4831,7 +4948,7 @@ iris_populate_tes_key(const struct iris_context *ice,
 static void
 iris_populate_gs_key(const struct iris_context *ice,
                      const struct shader_info *info,
-                     gl_shader_stage last_stage,
+                     mesa_shader_stage last_stage,
                      struct iris_gs_prog_key *key)
 {
    const struct iris_rasterizer_state *cso_rast = ice->state.cso_rast;
@@ -4851,26 +4968,21 @@ iris_populate_fs_key(const struct iris_context *ice,
                      struct iris_fs_prog_key *key)
 {
    struct iris_screen *screen = (void *) ice->ctx.screen;
-   const struct pipe_framebuffer_state *fb = &ice->state.framebuffer;
+   const struct pipe_framebuffer_state *fb = &ice->state.framebuffer.base;
    const struct iris_depth_stencil_alpha_state *zsa = ice->state.cso_zsa;
    const struct iris_rasterizer_state *rast = ice->state.cso_rast;
    const struct iris_blend_state *blend = ice->state.cso_blend;
 
    key->nr_color_regions = fb->nr_cbufs;
 
-   key->clamp_fragment_color = rast->clamp_fragment_color;
-
    key->alpha_to_coverage = blend->alpha_to_coverage;
 
    key->alpha_test_replicate_alpha = fb->nr_cbufs > 1 && zsa->alpha_enabled;
 
-   key->flat_shade = rast->flatshade &&
-      (info->inputs_read & (VARYING_BIT_COL0 | VARYING_BIT_COL1));
-
    key->persample_interp = rast->force_persample_interp;
    key->multisample_fbo = rast->multisample && fb->samples > 1;
 
-   key->coherent_fb_fetch = GFX_VER >= 9;
+   key->coherent_fb_fetch = GFX_VER >= 9 && GFX_VER < 20;
 
    key->force_dual_color_blend =
       screen->driconf.dual_color_blend_by_location &&
@@ -4883,43 +4995,59 @@ iris_populate_cs_key(const struct iris_context *ice,
 {
 }
 
-static uint64_t
-KSP(const struct iris_compiled_shader *shader)
+static inline uint32_t
+encode_sampler_count(const struct iris_screen *screen,
+                     const struct iris_compiled_shader *shader)
 {
-   struct iris_resource *res = (void *) shader->assembly.res;
-   return iris_bo_offset_from_base_address(res->bo) + shader->assembly.offset;
-}
-
-static uint32_t
-encode_sampler_count(const struct iris_compiled_shader *shader)
-{
-   uint32_t count = util_last_bit64(shader->bt.samplers_used_mask);
-   uint32_t count_by_4 = DIV_ROUND_UP(count, 4);
-
+#if GFX_VER == 11
+   /* Wa_1606682166 */
+   return 0;
+#else
+   if (!screen->driconf.force_sampler_prefetch)
+      return 0;
    /* We can potentially have way more than 32 samplers and that's ok.
     * However, the 3DSTATE_XS packets only have 3 bits to specify how
     * many to pre-fetch and all values above 4 are marked reserved.
     */
-   return MIN2(count_by_4, 4);
+   uint32_t count = util_last_bit64(shader->bt.samplers_used_mask);
+   return DIV_ROUND_UP(CLAMP(count, 0, 16), 4);
+#endif
+}
+
+static inline uint32_t
+encode_surface_count(const struct iris_screen *screen,
+                     const struct iris_compiled_shader *shader)
+{
+#if GFX_VERx10 >= 125
+   if (shader->stage == MESA_SHADER_COMPUTE &&
+       !screen->driconf.force_compute_surface_prefetch)
+      return 0;
+#endif
+   return shader->bt.size_bytes / 4;
 }
 
 #define INIT_THREAD_DISPATCH_FIELDS(pkt, prefix, stage)                   \
    pkt.KernelStartPointer = KSP(shader);                                  \
-   pkt.BindingTableEntryCount = shader->bt.size_bytes / 4;                \
-   pkt.SamplerCount = encode_sampler_count(shader);                       \
-   pkt.FloatingPointMode = prog_data->use_alt_mode;                       \
+   pkt.BindingTableEntryCount = encode_surface_count(screen, shader);     \
+   pkt.SamplerCount = encode_sampler_count(screen, shader);               \
+   pkt.FloatingPointMode = shader->use_alt_mode;                          \
                                                                           \
    pkt.DispatchGRFStartRegisterForURBData =                               \
-      prog_data->dispatch_grf_start_reg;                                  \
-   pkt.prefix##URBEntryReadLength = vue_prog_data->urb_read_length;       \
+      shader->dispatch_grf_start_reg;                                     \
+   pkt.prefix##URBEntryReadLength = vue_data->urb_read_length;            \
    pkt.prefix##URBEntryReadOffset = 0;                                    \
                                                                           \
    pkt.StatisticsEnable = true;                                           \
    pkt.Enable           = true;                                           \
                                                                           \
-   if (prog_data->total_scratch) {                                        \
+   if (shader->total_scratch) {                                           \
       INIT_THREAD_SCRATCH_SIZE(pkt)                                       \
    }
+
+/* Format expected for payload delivery, see 3DSTATE_(VS|HS|DS|GS|PS),
+ * 3DSTATE_BTD & CFE_STATE instruction definitions.
+ */
+#define SCRATCH_SPACE_BUFFER_SHIFT (6)
 
 #if GFX_VERx10 >= 125
 #define INIT_THREAD_SCRATCH_SIZE(pkt)
@@ -4927,13 +5055,13 @@ encode_sampler_count(const struct iris_compiled_shader *shader)
 {                                                                         \
    uint32_t pkt2[GENX(name##_length)] = {0};                              \
    _iris_pack_command(batch, GENX(name), pkt2, p) {                       \
-      p.ScratchSpaceBuffer = scratch_addr >> 4;                           \
+      p.ScratchSpaceBuffer = scratch_addr >> SCRATCH_SPACE_BUFFER_SHIFT;  \
    }                                                                      \
    iris_emit_merge(batch, pkt, pkt2, GENX(name##_length));                \
 }
 #else
 #define INIT_THREAD_SCRATCH_SIZE(pkt)                                     \
-   pkt.PerThreadScratchSpace = ffs(prog_data->total_scratch) - 11;
+   pkt.PerThreadScratchSpace = ffs(shader->total_scratch) - 11;
 #define MERGE_SCRATCH_ADDR(name)                                          \
 {                                                                         \
    uint32_t pkt2[GENX(name##_length)] = {0};                              \
@@ -4950,11 +5078,11 @@ encode_sampler_count(const struct iris_compiled_shader *shader)
  * Encode most of 3DSTATE_VS based on the compiled shader.
  */
 static void
-iris_store_vs_state(const struct intel_device_info *devinfo,
+iris_store_vs_state(const struct iris_screen *screen,
                     struct iris_compiled_shader *shader)
 {
-   struct brw_stage_prog_data *prog_data = shader->prog_data;
-   struct brw_vue_prog_data *vue_prog_data = (void *) prog_data;
+   const struct intel_device_info *devinfo = screen->devinfo;
+   struct iris_vue_data *vue_data = iris_vue_data(shader);
 
    iris_pack_command(GENX(3DSTATE_VS), shader->derived_data, vs) {
       INIT_THREAD_DISPATCH_FIELDS(vs, Vertex, MESA_SHADER_VERTEX);
@@ -4963,7 +5091,10 @@ iris_store_vs_state(const struct intel_device_info *devinfo,
       vs.SIMD8DispatchEnable = true;
 #endif
       vs.UserClipDistanceCullTestEnableBitmask =
-         vue_prog_data->cull_distance_mask;
+         vue_data->cull_distance_mask;
+#if GFX_VER >= 30
+      vs.RegistersPerThread = ptl_register_blocks(shader->brw_prog_data->grf_used);
+#endif
    }
 }
 
@@ -4971,12 +5102,12 @@ iris_store_vs_state(const struct intel_device_info *devinfo,
  * Encode most of 3DSTATE_HS based on the compiled shader.
  */
 static void
-iris_store_tcs_state(const struct intel_device_info *devinfo,
+iris_store_tcs_state(const struct iris_screen *screen,
                      struct iris_compiled_shader *shader)
 {
-   struct brw_stage_prog_data *prog_data = shader->prog_data;
-   struct brw_vue_prog_data *vue_prog_data = (void *) prog_data;
-   struct brw_tcs_prog_data *tcs_prog_data = (void *) prog_data;
+   const struct intel_device_info *devinfo = screen->devinfo;
+   struct iris_tcs_data *tcs_data = iris_tcs_data(shader);
+   struct iris_vue_data *vue_data = &tcs_data->base;
 
    iris_pack_command(GENX(3DSTATE_HS), shader->derived_data, hs) {
       INIT_THREAD_DISPATCH_FIELDS(hs, Vertex, MESA_SHADER_TESS_CTRL);
@@ -4988,12 +5119,12 @@ iris_store_tcs_state(const struct intel_device_info *devinfo,
        *    the number of instance count. The number of max threads must be
        *    more than 2 times the number of instance count.
        */
-      assert((devinfo->max_tcs_threads / 2) > tcs_prog_data->instances);
-      hs.DispatchGRFStartRegisterForURBData = prog_data->dispatch_grf_start_reg & 0x1f;
-      hs.DispatchGRFStartRegisterForURBData5 = prog_data->dispatch_grf_start_reg >> 5;
+      assert((devinfo->max_tcs_threads / 2) > tcs_data->instances);
+      hs.DispatchGRFStartRegisterForURBData = shader->dispatch_grf_start_reg & 0x1f;
+      hs.DispatchGRFStartRegisterForURBData5 = shader->dispatch_grf_start_reg >> 5;
 #endif
 
-      hs.InstanceCount = tcs_prog_data->instances - 1;
+      hs.InstanceCount = tcs_data->instances - 1;
       hs.MaximumNumberofThreads = devinfo->max_tcs_threads - 1;
       hs.IncludeVertexHandles = true;
 
@@ -5001,14 +5132,18 @@ iris_store_tcs_state(const struct intel_device_info *devinfo,
       /* Patch Count threshold specifies the maximum number of patches that
        * will be accumulated before a thread dispatch is forced.
        */
-      hs.PatchCountThreshold = tcs_prog_data->patch_count_threshold;
+      hs.PatchCountThreshold = tcs_data->patch_count_threshold;
 #endif
 
 #if GFX_VER >= 9
 #if GFX_VER < 20
-      hs.DispatchMode = vue_prog_data->dispatch_mode;
+      hs.DispatchMode = vue_data->dispatch_mode;
 #endif
-      hs.IncludePrimitiveID = tcs_prog_data->include_primitive_id;
+      hs.IncludePrimitiveID = tcs_data->include_primitive_id;
+#endif
+
+#if GFX_VER >= 30
+      hs.RegistersPerThread = ptl_register_blocks(shader->brw_prog_data->grf_used);
 #endif
    }
 }
@@ -5017,12 +5152,12 @@ iris_store_tcs_state(const struct intel_device_info *devinfo,
  * Encode 3DSTATE_TE and most of 3DSTATE_DS based on the compiled shader.
  */
 static void
-iris_store_tes_state(const struct intel_device_info *devinfo,
+iris_store_tes_state(const struct iris_screen *screen,
                      struct iris_compiled_shader *shader)
 {
-   struct brw_stage_prog_data *prog_data = shader->prog_data;
-   struct brw_vue_prog_data *vue_prog_data = (void *) prog_data;
-   struct brw_tes_prog_data *tes_prog_data = (void *) prog_data;
+   const struct intel_device_info *devinfo = screen->devinfo;
+   struct iris_tes_data *tes_data = iris_tes_data(shader);
+   struct iris_vue_data *vue_data = &tes_data->base;
 
    uint32_t *ds_state = (void *) shader->derived_data;
    uint32_t *te_state = ds_state + GENX(3DSTATE_DS_length);
@@ -5033,34 +5168,41 @@ iris_store_tes_state(const struct intel_device_info *devinfo,
       ds.DispatchMode = DISPATCH_MODE_SIMD8_SINGLE_PATCH;
       ds.MaximumNumberofThreads = devinfo->max_tes_threads - 1;
       ds.ComputeWCoordinateEnable =
-         tes_prog_data->domain == BRW_TESS_DOMAIN_TRI;
+         tes_data->domain == INTEL_TESS_DOMAIN_TRI;
 
 #if GFX_VER >= 12
-      ds.PrimitiveIDNotRequired = !tes_prog_data->include_primitive_id;
+      ds.PrimitiveIDNotRequired = !tes_data->include_primitive_id;
 #endif
       ds.UserClipDistanceCullTestEnableBitmask =
-         vue_prog_data->cull_distance_mask;
+         vue_data->cull_distance_mask;
+
+#if GFX_VER >= 30
+      ds.RegistersPerThread = ptl_register_blocks(shader->brw_prog_data->grf_used);
+#endif
    }
 
    iris_pack_command(GENX(3DSTATE_TE), te_state, te) {
-      te.Partitioning = tes_prog_data->partitioning;
-      te.OutputTopology = tes_prog_data->output_topology;
-      te.TEDomain = tes_prog_data->domain;
+      te.Partitioning = tes_data->partitioning;
+#if GFX_VER >= 20
+      te.NumberOfRegionsPerPatch = 2;
+#endif
+      te.OutputTopology = tes_data->output_topology;
+      te.TEDomain = tes_data->domain;
+#if GFX_VER >= 12
+      te.PatchHeaderLayout = tes_data->domain == INTEL_TESS_DOMAIN_TRI ?
+                             REVERSED_TRI_INSIDE_SEPARATE : REVERSED;
+#endif
       te.TEEnable = true;
       te.MaximumTessellationFactorOdd = 63.0;
       te.MaximumTessellationFactorNotOdd = 64.0;
 #if GFX_VERx10 >= 125
       STATIC_ASSERT(TEDMODE_OFF == 0);
-      if (intel_needs_workaround(devinfo, 14015055625)) {
-         te.TessellationDistributionMode = TEDMODE_OFF;
-      } else if (intel_needs_workaround(devinfo, 22012699309)) {
-         te.TessellationDistributionMode = TEDMODE_RR_STRICT;
-      } else {
-         te.TessellationDistributionMode = TEDMODE_RR_FREE;
-      }
 
    #if GFX_VER >= 20
-      te.TessellationDistributionLevel = TEDLEVEL_REGION;
+      if (intel_needs_workaround(devinfo, 16025857284))
+         te.TessellationDistributionLevel = TEDLEVEL_PATCH;
+      else
+         te.TessellationDistributionLevel = TEDLEVEL_REGION;
    #else
       te.TessellationDistributionLevel = TEDLEVEL_PATCH;
    #endif
@@ -5078,48 +5220,48 @@ iris_store_tes_state(const struct intel_device_info *devinfo,
  * Encode most of 3DSTATE_GS based on the compiled shader.
  */
 static void
-iris_store_gs_state(const struct intel_device_info *devinfo,
+iris_store_gs_state(const struct iris_screen *screen,
                     struct iris_compiled_shader *shader)
 {
-   struct brw_stage_prog_data *prog_data = shader->prog_data;
-   struct brw_vue_prog_data *vue_prog_data = (void *) prog_data;
-   struct brw_gs_prog_data *gs_prog_data = (void *) prog_data;
+   const struct intel_device_info *devinfo = screen->devinfo;
+   struct iris_gs_data *gs_data = iris_gs_data(shader);
+   struct iris_vue_data *vue_data = &gs_data->base;
 
    iris_pack_command(GENX(3DSTATE_GS), shader->derived_data, gs) {
       INIT_THREAD_DISPATCH_FIELDS(gs, Vertex, MESA_SHADER_GEOMETRY);
 
-      gs.OutputVertexSize = gs_prog_data->output_vertex_size_hwords * 2 - 1;
-      gs.OutputTopology = gs_prog_data->output_topology;
-      gs.ControlDataHeaderSize =
-         gs_prog_data->control_data_header_size_hwords;
-      gs.InstanceControl = gs_prog_data->invocations - 1;
+      gs.OutputVertexSize = gs_data->output_vertex_size_hwords * 2 - 1;
+      gs.OutputTopology = gs_data->output_topology;
+      gs.ControlDataHeaderSize = gs_data->control_data_header_size_hwords;
+      gs.InstanceControl = gs_data->invocations - 1;
 #if GFX_VER < 20
       gs.DispatchMode = DISPATCH_MODE_SIMD8;
 #endif
-      gs.IncludePrimitiveID = gs_prog_data->include_primitive_id;
-      gs.ControlDataFormat = gs_prog_data->control_data_format;
-      gs.ReorderMode = TRAILING;
-      gs.ExpectedVertexCount = gs_prog_data->vertices_in;
+      gs.IncludePrimitiveID = gs_data->include_primitive_id;
+      gs.ControlDataFormat = gs_data->control_data_format;
+      gs.ExpectedVertexCount = gs_data->vertices_in;
       gs.MaximumNumberofThreads =
          GFX_VER == 8 ? (devinfo->max_gs_threads / 2 - 1)
                       : (devinfo->max_gs_threads - 1);
 
-      if (gs_prog_data->static_vertex_count != -1) {
+      if (gs_data->static_vertex_count != -1) {
          gs.StaticOutput = true;
-         gs.StaticOutputVertexCount = gs_prog_data->static_vertex_count;
+         gs.StaticOutputVertexCount = gs_data->static_vertex_count;
       }
-      gs.IncludeVertexHandles = vue_prog_data->include_vue_handles;
+      gs.IncludeVertexHandles = vue_data->include_vue_handles;
 
-      gs.UserClipDistanceCullTestEnableBitmask =
-         vue_prog_data->cull_distance_mask;
+      gs.UserClipDistanceCullTestEnableBitmask = vue_data->cull_distance_mask;
 
       const int urb_entry_write_offset = 1;
       const uint32_t urb_entry_output_length =
-         DIV_ROUND_UP(vue_prog_data->vue_map.num_slots, 2) -
-         urb_entry_write_offset;
+         DIV_ROUND_UP(vue_data->vue_map.num_slots, 2) - urb_entry_write_offset;
 
       gs.VertexURBEntryOutputReadOffset = urb_entry_write_offset;
       gs.VertexURBEntryOutputLength = MAX2(urb_entry_output_length, 1);
+
+#if GFX_VER >= 30
+      gs.RegistersPerThread = ptl_register_blocks(shader->brw_prog_data->grf_used);
+#endif
    }
 }
 
@@ -5127,25 +5269,30 @@ iris_store_gs_state(const struct intel_device_info *devinfo,
  * Encode most of 3DSTATE_PS and 3DSTATE_PS_EXTRA based on the shader.
  */
 static void
-iris_store_fs_state(const struct intel_device_info *devinfo,
+iris_store_fs_state(const struct iris_screen *screen,
                     struct iris_compiled_shader *shader)
 {
-   struct brw_stage_prog_data *prog_data = shader->prog_data;
-   struct brw_wm_prog_data *wm_prog_data = (void *) shader->prog_data;
+   const struct intel_device_info *devinfo = screen->devinfo;
+   struct iris_fs_data *fs_data = iris_fs_data(shader);
 
    uint32_t *ps_state = (void *) shader->derived_data;
    uint32_t *psx_state = ps_state + GENX(3DSTATE_PS_length);
 
    iris_pack_command(GENX(3DSTATE_PS), ps_state, ps) {
-      ps.VectorMaskEnable = wm_prog_data->uses_vmask;
-      ps.BindingTableEntryCount = shader->bt.size_bytes / 4;
-      ps.SamplerCount = encode_sampler_count(shader);
-      ps.FloatingPointMode = prog_data->use_alt_mode;
+      ps.VectorMaskEnable = fs_data->uses_vmask;
+      ps.BindingTableEntryCount = encode_surface_count(screen, shader);
+      ps.SamplerCount = encode_sampler_count(screen, shader);
+      ps.FloatingPointMode = shader->use_alt_mode;
       ps.MaximumNumberofThreadsPerPSD =
          devinfo->max_threads_per_psd - (GFX_VER == 8 ? 2 : 1);
 
 #if GFX_VER < 20
-      ps.PushConstantEnable = prog_data->ubo_ranges[0].length > 0;
+      ps.PushConstantEnable = devinfo->needs_null_push_constant_tbimr_workaround ||
+                              shader->ubo_ranges[0].length > 0;
+#endif
+
+#if GFX_VER >= 30
+      ps.RegistersPerThread = ptl_register_blocks(shader->brw_prog_data->grf_used);
 #endif
 
       /* From the documentation for this packet:
@@ -5162,33 +5309,43 @@ iris_store_fs_state(const struct intel_device_info *devinfo,
        * look useful at the moment.  We might need this in future.
        */
       ps.PositionXYOffsetSelect =
-         wm_prog_data->uses_pos_offset ? POSOFFSET_SAMPLE : POSOFFSET_NONE;
+         fs_data->uses_pos_offset ? POSOFFSET_SAMPLE : POSOFFSET_NONE;
 
-      if (prog_data->total_scratch) {
+      if (shader->total_scratch) {
          INIT_THREAD_SCRATCH_SIZE(ps);
       }
    }
 
    iris_pack_command(GENX(3DSTATE_PS_EXTRA), psx_state, psx) {
       psx.PixelShaderValid = true;
-      psx.PixelShaderComputedDepthMode = wm_prog_data->computed_depth_mode;
-      psx.PixelShaderKillsPixel = wm_prog_data->uses_kill;
+      psx.PixelShaderComputedDepthMode = fs_data->computed_depth_mode;
+      psx.PixelShaderKillsPixel = fs_data->uses_kill;
 #if GFX_VER < 20
-      psx.AttributeEnable = wm_prog_data->num_varying_inputs != 0;
+      psx.AttributeEnable = fs_data->num_varying_inputs != 0;
 #endif
-      psx.PixelShaderUsesSourceDepth = wm_prog_data->uses_src_depth;
-      psx.PixelShaderUsesSourceW = wm_prog_data->uses_src_w;
-      psx.PixelShaderIsPerSample =
-         brw_wm_prog_data_is_persample(wm_prog_data, 0);
-      psx.oMaskPresenttoRenderTarget = wm_prog_data->uses_omask;
+      psx.PixelShaderUsesSourceDepth = fs_data->uses_src_depth;
+      psx.PixelShaderUsesSourceW = fs_data->uses_src_w;
+      psx.PixelShaderIsPerSample = fs_data->is_per_sample;
+      psx.oMaskPresenttoRenderTarget = fs_data->uses_omask;
 
 #if GFX_VER >= 9
 #if GFX_VER >= 20
-      assert(!wm_prog_data->pulls_bary);
+      assert(!fs_data->pulls_bary);
 #else
-      psx.PixelShaderPullsBary = wm_prog_data->pulls_bary;
+      psx.PixelShaderPullsBary = fs_data->pulls_bary;
 #endif
-      psx.PixelShaderComputesStencil = wm_prog_data->computed_stencil;
+      psx.PixelShaderComputesStencil = fs_data->computed_stencil;
+#endif
+
+#if GFX_VER >= 11
+      psx.PixelShaderRequiresSubpixelSampleOffsets =
+         fs_data->uses_sample_offsets;
+      psx.PixelShaderRequiresNonPerspectiveBaryPlaneCoefficients =
+         fs_data->uses_npc_bary_coefficients;
+      psx.PixelShaderRequiresPerspectiveBaryPlaneCoefficients =
+         fs_data->uses_pc_bary_coefficients;
+      psx.PixelShaderRequiresSourceDepthandorWPlaneCoefficients =
+         fs_data->uses_depth_w_coefficients;
 #endif
    }
 }
@@ -5199,28 +5356,26 @@ iris_store_fs_state(const struct intel_device_info *devinfo,
  * This must match the data written by the iris_store_xs_state() functions.
  */
 static void
-iris_store_cs_state(const struct intel_device_info *devinfo,
+iris_store_cs_state(const struct iris_screen *screen,
                     struct iris_compiled_shader *shader)
 {
-   struct brw_cs_prog_data *cs_prog_data = (void *) shader->prog_data;
+   struct iris_cs_data *cs_data = iris_cs_data(shader);
    void *map = shader->derived_data;
 
    iris_pack_state(GENX(INTERFACE_DESCRIPTOR_DATA), map, desc) {
 #if GFX_VERx10 < 125
-      desc.ConstantURBEntryReadLength = cs_prog_data->push.per_thread.regs;
+      desc.ConstantURBEntryReadLength = cs_data->push.per_thread.regs;
       desc.CrossThreadConstantDataReadLength =
-         cs_prog_data->push.cross_thread.regs;
+         cs_data->push.cross_thread.regs;
 #else
-      assert(cs_prog_data->push.per_thread.regs == 0);
-      assert(cs_prog_data->push.cross_thread.regs == 0);
+      assert(cs_data->push.per_thread.regs == 0);
+      assert(cs_data->push.cross_thread.regs == 0);
 #endif
 #if GFX_VERx10 <= 125
-      desc.BarrierEnable = cs_prog_data->uses_barrier;
+      desc.BarrierEnable = cs_data->uses_barrier;
 #endif
-      /* Typically set to 0 to avoid prefetching on every thread dispatch. */
-      desc.BindingTableEntryCount = devinfo->verx10 == 125 ?
-         0 : MIN2(shader->bt.size_bytes / 4, 31);
-      desc.SamplerCount = encode_sampler_count(shader);
+      desc.BindingTableEntryCount = MIN2(encode_surface_count(screen, shader), 31);
+      desc.SamplerCount = encode_sampler_count(screen, shader);
       /* TODO: Check if we are missing workarounds and enable mid-thread
        * preemption.
        *
@@ -5234,6 +5389,10 @@ iris_store_cs_state(const struct intel_device_info *devinfo,
       desc.ThreadPreemption = false;
 #elif GFX_VER >= 12
       desc.ThreadPreemptionDisable = true;
+#endif
+#if GFX_VER >= 30
+      desc.RegistersPerThread = ptl_register_blocks(
+         shader->brw_prog_data->grf_used);
 #endif
    }
 }
@@ -5264,28 +5423,28 @@ iris_derived_program_state_size(enum iris_program_cache_id cache_id)
  * get most of the state packet without having to reconstruct it.
  */
 static void
-iris_store_derived_program_state(const struct intel_device_info *devinfo,
+iris_store_derived_program_state(const struct iris_screen *screen,
                                  enum iris_program_cache_id cache_id,
                                  struct iris_compiled_shader *shader)
 {
    switch (cache_id) {
    case IRIS_CACHE_VS:
-      iris_store_vs_state(devinfo, shader);
+      iris_store_vs_state(screen, shader);
       break;
    case IRIS_CACHE_TCS:
-      iris_store_tcs_state(devinfo, shader);
+      iris_store_tcs_state(screen, shader);
       break;
    case IRIS_CACHE_TES:
-      iris_store_tes_state(devinfo, shader);
+      iris_store_tes_state(screen, shader);
       break;
    case IRIS_CACHE_GS:
-      iris_store_gs_state(devinfo, shader);
+      iris_store_gs_state(screen, shader);
       break;
    case IRIS_CACHE_FS:
-      iris_store_fs_state(devinfo, shader);
+      iris_store_fs_state(screen, shader);
       break;
    case IRIS_CACHE_CS:
-      iris_store_cs_state(devinfo, shader);
+      iris_store_cs_state(screen, shader);
       break;
    case IRIS_CACHE_BLORP:
       break;
@@ -5431,14 +5590,14 @@ use_surface_state(struct iris_batch *batch,
 static uint32_t
 use_surface(struct iris_context *ice,
             struct iris_batch *batch,
-            struct pipe_surface *p_surf,
+            struct iris_surface *surf,
+            struct pipe_resource *p_res,
             bool writeable,
             enum isl_aux_usage aux_usage,
             bool is_read_surface,
             enum iris_domain access)
 {
-   struct iris_surface *surf = (void *) p_surf;
-   struct iris_resource *res = (void *) p_surf->texture;
+      struct iris_resource *res = (void *)p_res;
 
    if (GFX_VER == 8 && is_read_surface && !surf->surface_state_read.ref.res) {
       upload_surface_states(ice->state.surface_uploader,
@@ -5573,7 +5732,7 @@ use_image(struct iris_batch *batch, struct iris_context *ice,
 static void
 iris_populate_binding_table(struct iris_context *ice,
                             struct iris_batch *batch,
-                            gl_shader_stage stage,
+                            mesa_shader_stage stage,
                             bool pin_only)
 {
    const struct iris_binder *binder = &ice->state.binder;
@@ -5582,7 +5741,6 @@ iris_populate_binding_table(struct iris_context *ice,
       return;
 
    struct iris_binding_table *bt = &shader->bt;
-   UNUSED struct brw_stage_prog_data *prog_data = shader->prog_data;
    struct iris_shader_state *shs = &ice->state.shaders[stage];
    uint32_t surf_base_offset = GFX_VER < 11 ? binder->bo->address : 0;
 
@@ -5609,13 +5767,14 @@ iris_populate_binding_table(struct iris_context *ice,
    }
 
    if (stage == MESA_SHADER_FRAGMENT) {
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+      struct iris_framebuffer_state *cso_fb = &ice->state.framebuffer;
       /* Note that cso_fb->nr_cbufs == fs_key->nr_color_regions. */
-      if (cso_fb->nr_cbufs) {
-         for (unsigned i = 0; i < cso_fb->nr_cbufs; i++) {
+      if (cso_fb->base.nr_cbufs) {
+         for (unsigned i = 0; i < cso_fb->base.nr_cbufs; i++) {
             uint32_t addr;
-            if (cso_fb->cbufs[i]) {
-               addr = use_surface(ice, batch, cso_fb->cbufs[i], true,
+            if (cso_fb->base.cbufs[i].texture) {
+               addr = use_surface(ice, batch, &cso_fb->i_cbufs[i],
+                                  cso_fb->base.cbufs[i].texture, true,
                                   ice->state.draw_aux_usage[i], false,
                                   IRIS_DOMAIN_RENDER_WRITE);
             } else {
@@ -5623,7 +5782,7 @@ iris_populate_binding_table(struct iris_context *ice,
             }
             push_bt_entry(addr);
          }
-      } else if (GFX_VER < 11) {
+      } else if (bt->use_null_rt) {
          uint32_t addr = use_null_fb_surface(batch, ice);
          push_bt_entry(addr);
       }
@@ -5631,15 +5790,16 @@ iris_populate_binding_table(struct iris_context *ice,
 
 #define foreach_surface_used(index, group) \
    bt_assert(group); \
-   for (int index = 0; index < bt->sizes[group]; index++) \
+   for (int index = 0; index < bt->surf_count[group]; index++) \
       if (iris_group_index_to_bti(bt, group, index) != \
           IRIS_SURFACE_NOT_USED)
 
    foreach_surface_used(i, IRIS_SURFACE_GROUP_RENDER_TARGET_READ) {
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+      struct iris_framebuffer_state *cso_fb = &ice->state.framebuffer;
       uint32_t addr;
-      if (cso_fb->cbufs[i]) {
-         addr = use_surface(ice, batch, cso_fb->cbufs[i],
+      if (cso_fb->base.cbufs[i].texture) {
+         addr = use_surface(ice, batch, &cso_fb->i_cbufs[i],
+                            cso_fb->base.cbufs[i].texture,
                             false, ice->state.draw_aux_usage[i], true,
                             IRIS_DOMAIN_SAMPLER_READ);
          push_bt_entry(addr);
@@ -5700,14 +5860,14 @@ iris_use_optional_res(struct iris_batch *batch,
 
 static void
 pin_depth_and_stencil_buffers(struct iris_batch *batch,
-                              struct pipe_surface *zsbuf,
+                              struct pipe_resource *zsbuf,
                               struct iris_depth_stencil_alpha_state *cso_zsa)
 {
    if (!zsbuf)
       return;
 
    struct iris_resource *zres, *sres;
-   iris_get_depth_stencil_resources(zsbuf->texture, &zres, &sres);
+   iris_get_depth_stencil_resources(zsbuf, &zres, &sres);
 
    if (zres) {
       iris_use_pinned_bo(batch, zres->bo, cso_zsa->depth_writes_enabled,
@@ -5728,25 +5888,25 @@ pin_depth_and_stencil_buffers(struct iris_batch *batch,
 static uint32_t
 pin_scratch_space(struct iris_context *ice,
                   struct iris_batch *batch,
-                  const struct brw_stage_prog_data *prog_data,
-                  gl_shader_stage stage)
+                  const struct iris_compiled_shader *shader,
+                  mesa_shader_stage stage)
 {
    uint32_t scratch_addr = 0;
 
-   if (prog_data->total_scratch > 0) {
+   if (shader->total_scratch > 0) {
       struct iris_bo *scratch_bo =
-         iris_get_scratch_space(ice, prog_data->total_scratch, stage);
+         iris_get_scratch_space(ice, shader->total_scratch, stage);
       iris_use_pinned_bo(batch, scratch_bo, true, IRIS_DOMAIN_NONE);
 
 #if GFX_VERx10 >= 125
       const struct iris_state_ref *ref =
-         iris_get_scratch_surf(ice, prog_data->total_scratch);
+         iris_get_scratch_surf(ice, shader->total_scratch);
       iris_use_pinned_bo(batch, iris_resource_bo(ref->res),
                          false, IRIS_DOMAIN_NONE);
       scratch_addr = ref->offset +
                      iris_resource_bo(ref->res)->address -
                      IRIS_MEMZONE_SCRATCH_START;
-      assert((scratch_addr & 0x3f) == 0 && scratch_addr < (1 << 26));
+      assert(util_is_aligned(scratch_addr, 64) && scratch_addr < (1 << 26));
 #else
       scratch_addr = scratch_bo->address;
 #endif
@@ -5828,27 +5988,31 @@ iris_restore_render_saved_bos(struct iris_context *ice,
       if (!shader)
          continue;
 
-      struct brw_stage_prog_data *prog_data = (void *) shader->prog_data;
-
       for (int i = 0; i < 4; i++) {
-         const struct brw_ubo_range *range = &prog_data->ubo_ranges[i];
+         const struct iris_ubo_range *range = &shader->ubo_ranges[i];
 
          if (range->length == 0)
             continue;
 
-         /* Range block is a binding table index, map back to UBO index. */
-         unsigned block_index = iris_bti_to_group_index(
-            &shader->bt, IRIS_SURFACE_GROUP_UBO, range->block);
-         assert(block_index != IRIS_SURFACE_NOT_USED);
+         struct iris_bo *bo;
+         if (range->block == IRIS_SURFACE_NULL_PUSH_TBIMR_WA) {
+            bo = batch->screen->workaround_bo;
+         } else {
+            /* Range block is a binding table index, map back to UBO index. */
+            unsigned block_index = iris_bti_to_group_index(
+               &shader->bt, IRIS_SURFACE_GROUP_UBO, range->block);
+            assert(block_index != IRIS_SURFACE_NOT_USED);
 
-         struct pipe_shader_buffer *cbuf = &shs->constbuf[block_index];
-         struct iris_resource *res = (void *) cbuf->buffer;
+            struct pipe_shader_buffer *cbuf = &shs->constbuf[block_index];
+            struct iris_resource *res = (void *) cbuf->buffer;
 
-         if (res)
-            iris_use_pinned_bo(batch, res->bo, false, IRIS_DOMAIN_OTHER_READ);
-         else
-            iris_use_pinned_bo(batch, batch->screen->workaround_bo, false,
-                               IRIS_DOMAIN_OTHER_READ);
+            if (res)
+               bo = res->bo;
+            else
+               bo = batch->screen->workaround_bo;
+         }
+
+         iris_use_pinned_bo(batch, bo, false, IRIS_DOMAIN_OTHER_READ);
       }
    }
 
@@ -5875,15 +6039,15 @@ iris_restore_render_saved_bos(struct iris_context *ice,
             struct iris_bo *bo = iris_resource_bo(shader->assembly.res);
             iris_use_pinned_bo(batch, bo, false, IRIS_DOMAIN_NONE);
 
-            pin_scratch_space(ice, batch, shader->prog_data, stage);
+            pin_scratch_space(ice, batch, shader, stage);
          }
       }
    }
 
    if ((clean & IRIS_DIRTY_DEPTH_BUFFER) &&
        (clean & IRIS_DIRTY_WM_DEPTH_STENCIL)) {
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
-      pin_depth_and_stencil_buffers(batch, cso_fb->zsbuf, ice->state.cso_zsa);
+      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
+      pin_depth_and_stencil_buffers(batch, cso_fb->zsbuf.texture, ice->state.cso_zsa);
    }
 
    iris_use_optional_res(batch, ice->state.last_res.index_buffer, false,
@@ -5898,13 +6062,6 @@ iris_restore_render_saved_bos(struct iris_context *ice,
                             IRIS_DOMAIN_VF_READ);
       }
    }
-
-#if GFX_VERx10 == 125
-   iris_use_pinned_bo(batch, iris_resource_bo(ice->state.pixel_hashing_tables),
-                      false, IRIS_DOMAIN_NONE);
-#else
-   assert(!ice->state.pixel_hashing_tables);
-#endif
 }
 
 static void
@@ -5948,7 +6105,7 @@ iris_restore_compute_saved_bos(struct iris_context *ice,
             iris_use_pinned_bo(batch, curbe_bo, false, IRIS_DOMAIN_NONE);
          }
 
-         pin_scratch_space(ice, batch, shader->prog_data, stage);
+         pin_scratch_space(ice, batch, shader, stage);
       }
    }
 }
@@ -6049,12 +6206,14 @@ iris_viewport_zmin_zmax(const struct pipe_viewport_state *vp, bool halfz,
 static inline void
 batch_emit_fast_color_dummy_blit(struct iris_batch *batch)
 {
-#if GFX_VERx10 >= 125
+#if INTEL_WA_16018063123_GFX_VER
    iris_emit_cmd(batch, GENX(XY_FAST_COLOR_BLT), blt) {
+      uint32_t mocs = iris_mocs(batch->screen->workaround_address.bo,
+                                &batch->screen->isl_dev,
+                                ISL_SURF_USAGE_BLITTER_DST_BIT);
+
       blt.DestinationBaseAddress = batch->screen->workaround_address;
-      blt.DestinationMOCS = iris_mocs(batch->screen->workaround_address.bo,
-                                      &batch->screen->isl_dev,
-                                      ISL_SURF_USAGE_BLITTER_DST_BIT);
+      blt.DestinationMOCS = mocs;
       blt.DestinationPitch = 63;
       blt.DestinationX2 = 1;
       blt.DestinationY2 = 4;
@@ -6064,6 +6223,8 @@ batch_emit_fast_color_dummy_blit(struct iris_batch *batch)
       blt.DestinationSurfaceQPitch = 4;
       blt.DestinationTiling = XY_TILE_LINEAR;
    }
+#else
+   UNREACHABLE("Not implemented");
 #endif
 }
 
@@ -6075,43 +6236,23 @@ invalidate_aux_map_state_per_engine(struct iris_batch *batch)
 
    switch (batch->name) {
    case IRIS_BATCH_RENDER: {
-      /* HSD 1209978178: docs say that before programming the aux table:
-       *
-       *    "Driver must ensure that the engine is IDLE but ensure it doesn't
-       *    add extra flushes in the case it knows that the engine is already
-       *    IDLE."
-       *
-       * An end of pipe sync is needed here, otherwise we see GPU hangs in
-       * dEQP-GLES31.functional.copy_image.* tests.
-       *
-       * HSD 22012751911: SW Programming sequence when issuing aux invalidation:
-       *
-       *    "Render target Cache Flush + L3 Fabric Flush + State Invalidation + CS Stall"
-       *
-       * Notice we don't set the L3 Fabric Flush here, because we have
-       * PIPE_CONTROL_CS_STALL. The PIPE_CONTROL::L3 Fabric Flush
-       * documentation says :
-       *
-       *    "L3 Fabric Flush will ensure all the pending transactions in the
-       *     L3 Fabric are flushed to global observation point. HW does
-       *     implicit L3 Fabric Flush on all stalling flushes (both explicit
-       *     and implicit) and on PIPECONTROL having Post Sync Operation
-       *     enabled."
-       *
-       * Therefore setting L3 Fabric Flush here would be redundant.
-       *
-       * From Bspec 43904 (Register_CCSAuxiliaryTableInvalidate):
+      /* From Bspec 43904 (Register_CCSAuxiliaryTableInvalidate):
        * RCS engine idle sequence:
+       *
+       *    Gfx12+:
+       *       PIPE_CONTROL:- DC Flush + L3 Fabric Flush + CS Stall + Render
+       *                      Target Cache Flush + Depth Cache
        *
        *    Gfx125+:
        *       PIPE_CONTROL:- DC Flush + L3 Fabric Flush + CS Stall + Render
        *                      Target Cache Flush + Depth Cache + CCS flush
-       *
        */
       iris_emit_end_of_pipe_sync(batch, "Invalidate aux map table",
+                                 PIPE_CONTROL_DATA_CACHE_FLUSH |
+                                 PIPE_CONTROL_L3_FABRIC_FLUSH |
                                  PIPE_CONTROL_CS_STALL |
                                  PIPE_CONTROL_RENDER_TARGET_FLUSH |
-                                 PIPE_CONTROL_STATE_CACHE_INVALIDATE |
+                                 PIPE_CONTROL_DEPTH_CACHE_FLUSH |
                                  (GFX_VERx10 == 125 ?
                                   PIPE_CONTROL_CCS_CACHE_FLUSH : 0));
 
@@ -6119,27 +6260,18 @@ invalidate_aux_map_state_per_engine(struct iris_batch *batch)
       break;
    }
    case IRIS_BATCH_COMPUTE: {
-      /*
-       * Notice we don't set the L3 Fabric Flush here, because we have
-       * PIPE_CONTROL_CS_STALL. The PIPE_CONTROL::L3 Fabric Flush
-       * documentation says :
-       *
-       *    "L3 Fabric Flush will ensure all the pending transactions in the
-       *     L3 Fabric are flushed to global observation point. HW does
-       *     implicit L3 Fabric Flush on all stalling flushes (both explicit
-       *     and implicit) and on PIPECONTROL having Post Sync Operation
-       *     enabled."
-       *
-       * Therefore setting L3 Fabric Flush here would be redundant.
-       *
-       * From Bspec 43904 (Register_CCSAuxiliaryTableInvalidate):
+      /* From Bspec 43904 (Register_CCSAuxiliaryTableInvalidate):
        * Compute engine idle sequence:
+       *
+       *    Gfx12+:
+       *       PIPE_CONTROL:- DC Flush + L3 Fabric Flush + CS Stall
        *
        *    Gfx125+:
        *       PIPE_CONTROL:- DC Flush + L3 Fabric Flush + CS Stall + CCS flush
        */
       iris_emit_end_of_pipe_sync(batch, "Invalidate aux map table",
                                  PIPE_CONTROL_DATA_CACHE_FLUSH |
+                                 PIPE_CONTROL_L3_FABRIC_FLUSH |
                                  PIPE_CONTROL_CS_STALL |
                                  (GFX_VERx10 == 125 ?
                                   PIPE_CONTROL_CCS_CACHE_FLUSH : 0));
@@ -6150,7 +6282,7 @@ invalidate_aux_map_state_per_engine(struct iris_batch *batch)
    case IRIS_BATCH_BLITTER: {
 #if GFX_VERx10 >= 125
       /* Wa_16018063123 - emit fast color dummy blit before MI_FLUSH_DW. */
-      if (intel_needs_workaround(batch->screen->devinfo, 16018063123))
+      if (INTEL_WA_16018063123_GFX_VER)
          batch_emit_fast_color_dummy_blit(batch);
 
       /*
@@ -6180,7 +6312,7 @@ invalidate_aux_map_state_per_engine(struct iris_batch *batch)
       break;
    }
    default:
-      unreachable("Invalid batch for aux map invalidation");
+      UNREACHABLE("Invalid batch for aux map invalidation");
       break;
    }
 
@@ -6225,7 +6357,6 @@ static void
 init_aux_map_state(struct iris_batch *batch)
 {
    struct iris_screen *screen = batch->screen;
-   const struct intel_device_info *devinfo = screen->devinfo;
    void *aux_map_ctx = iris_bufmgr_get_aux_map_context(screen->bufmgr);
    if (!aux_map_ctx)
       return;
@@ -6236,8 +6367,7 @@ init_aux_map_state(struct iris_batch *batch)
    uint32_t reg = 0;
    switch (batch->name) {
    case IRIS_BATCH_COMPUTE:
-      if (devinfo->has_compute_engine &&
-          debug_get_bool_option("INTEL_COMPUTE_CLASS", false)) {
+      if (iris_bufmgr_compute_engine_supported(screen->bufmgr)) {
          reg = GENX(COMPCS0_AUX_TABLE_BASE_ADDR_num);
          break;
       }
@@ -6252,7 +6382,7 @@ init_aux_map_state(struct iris_batch *batch)
 #endif
       break;
    default:
-      unreachable("Invalid batch for aux map init.");
+      UNREACHABLE("Invalid batch for aux map init.");
    }
 
    if (reg)
@@ -6277,13 +6407,12 @@ setup_constant_buffers(struct iris_context *ice,
 {
    struct iris_shader_state *shs = &ice->state.shaders[stage];
    struct iris_compiled_shader *shader = ice->shaders.prog[stage];
-   struct brw_stage_prog_data *prog_data = (void *) shader->prog_data;
 
    uint32_t push_range_sum = 0;
 
    int n = 0;
    for (int i = 0; i < 4; i++) {
-      const struct brw_ubo_range *range = &prog_data->ubo_ranges[i];
+      const struct iris_ubo_range *range = &shader->ubo_ranges[i];
 
       if (range->length == 0)
          continue;
@@ -6293,23 +6422,42 @@ setup_constant_buffers(struct iris_context *ice,
       if (range->length > push_bos->max_length)
          push_bos->max_length = range->length;
 
-      /* Range block is a binding table index, map back to UBO index. */
-      unsigned block_index = iris_bti_to_group_index(
-         &shader->bt, IRIS_SURFACE_GROUP_UBO, range->block);
-      assert(block_index != IRIS_SURFACE_NOT_USED);
 
-      struct pipe_shader_buffer *cbuf = &shs->constbuf[block_index];
-      struct iris_resource *res = (void *) cbuf->buffer;
+      struct iris_address push_addr;
+      if (range->block == IRIS_SURFACE_NULL_PUSH_TBIMR_WA) {
+         /* Pass a single-register push constant payload for the PS
+          * stage even if empty, since PS invocations with zero push
+          * constant cycles have been found to cause hangs with TBIMR
+          * enabled.  See HSDES #22020184996.
+          *
+          * XXX - Use workaround infrastructure and final workaround
+          *       when provided by hardware team.
+          */
+         push_addr = (struct iris_address) {
+            .bo = batch->screen->workaround_bo,
+            .offset = 1024,
+         };
+      } else {
+         /* Range block is a binding table index, map back to UBO index. */
+         unsigned block_index = iris_bti_to_group_index(
+            &shader->bt, IRIS_SURFACE_GROUP_UBO, range->block);
+         assert(block_index != IRIS_SURFACE_NOT_USED);
 
-      assert(cbuf->buffer_offset % 32 == 0);
+         struct pipe_shader_buffer *cbuf = &shs->constbuf[block_index];
+         struct iris_resource *res = (void *) cbuf->buffer;
 
-      if (res)
-         iris_emit_buffer_barrier_for(batch, res->bo, IRIS_DOMAIN_OTHER_READ);
+         assert(cbuf->buffer_offset % 32 == 0);
+
+         if (res)
+            iris_emit_buffer_barrier_for(batch, res->bo, IRIS_DOMAIN_OTHER_READ);
+
+         push_addr = res ?
+            ro_bo(res->bo, range->start * 32 + cbuf->buffer_offset) :
+            batch->screen->workaround_address;
+      }
 
       push_bos->buffers[n].length = range->length;
-      push_bos->buffers[n].addr =
-         res ? ro_bo(res->bo, range->start * 32 + cbuf->buffer_offset)
-         : batch->screen->workaround_address;
+      push_bos->buffers[n].addr = push_addr;
       n++;
    }
 
@@ -6330,8 +6478,6 @@ emit_push_constant_packets(struct iris_context *ice,
                            const struct push_bos *push_bos)
 {
    UNUSED struct isl_device *isl_dev = &batch->screen->isl_dev;
-   struct iris_compiled_shader *shader = ice->shaders.prog[stage];
-   struct brw_stage_prog_data *prog_data = (void *) shader->prog_data;
 
    iris_emit_cmd(batch, GENX(3DSTATE_CONSTANT_VS), pkt) {
       pkt._3DCommandSubOpcode = push_constant_opcodes[stage];
@@ -6340,26 +6486,24 @@ emit_push_constant_packets(struct iris_context *ice,
       pkt.MOCS = isl_mocs(isl_dev, 0, false);
 #endif
 
-      if (prog_data) {
-         /* The Skylake PRM contains the following restriction:
-          *
-          *    "The driver must ensure The following case does not occur
-          *     without a flush to the 3D engine: 3DSTATE_CONSTANT_* with
-          *     buffer 3 read length equal to zero committed followed by a
-          *     3DSTATE_CONSTANT_* with buffer 0 read length not equal to
-          *     zero committed."
-          *
-          * To avoid this, we program the buffers in the highest slots.
-          * This way, slot 0 is only used if slot 3 is also used.
-          */
-         int n = push_bos->buffer_count;
-         assert(n <= 4);
-         const unsigned shift = 4 - n;
-         for (int i = 0; i < n; i++) {
-            pkt.ConstantBody.ReadLength[i + shift] =
-               push_bos->buffers[i].length;
-            pkt.ConstantBody.Buffer[i + shift] = push_bos->buffers[i].addr;
-         }
+      /* The Skylake PRM contains the following restriction:
+       *
+       *    "The driver must ensure The following case does not occur
+       *     without a flush to the 3D engine: 3DSTATE_CONSTANT_* with
+       *     buffer 3 read length equal to zero committed followed by a
+       *     3DSTATE_CONSTANT_* with buffer 0 read length not equal to
+       *     zero committed."
+       *
+       * To avoid this, we program the buffers in the highest slots.
+       * This way, slot 0 is only used if slot 3 is also used.
+       */
+      const int n = push_bos->buffer_count;
+      assert(n <= 4);
+      const unsigned shift = 4 - n;
+      for (int i = 0; i < n; i++) {
+         pkt.ConstantBody.ReadLength[i + shift] =
+            push_bos->buffers[i].length;
+         pkt.ConstantBody.Buffer[i + shift] = push_bos->buffers[i].addr;
       }
    }
 }
@@ -6374,9 +6518,11 @@ emit_push_constant_packet_all(struct iris_context *ice,
    struct isl_device *isl_dev = &batch->screen->isl_dev;
 
    if (!push_bos) {
-      iris_emit_cmd(batch, GENX(3DSTATE_CONSTANT_ALL), pc) {
-         pc.ShaderUpdateEnable = shader_mask;
-         pc.MOCS = iris_mocs(NULL, isl_dev, 0);
+      if (shader_mask) {
+         iris_emit_cmd(batch, GENX(3DSTATE_CONSTANT_ALL), pc) {
+            pc.ShaderUpdateEnable = shader_mask;
+            pc.MOCS = iris_mocs(NULL, isl_dev, 0);
+         }
       }
       return;
    }
@@ -6464,6 +6610,9 @@ calculate_tile_dimensions(struct iris_context *ice,
    struct iris_screen *screen = (void *)ice->ctx.screen;
    const struct intel_device_info *devinfo = screen->devinfo;
 
+   assert(GFX_VER == 12);
+   const unsigned aux_scale = ISL_MAIN_TO_CCS_SIZE_RATIO_XE;
+
    /* Perform a rough calculation of the tile cache footprint of the
     * pixel pipeline, approximating it as the sum of the amount of
     * memory used per pixel by every render target, depth, stencil and
@@ -6471,33 +6620,35 @@ calculate_tile_dimensions(struct iris_context *ice,
     */
    unsigned pixel_size = 0;
 
-   struct pipe_framebuffer_state *cso = &ice->state.framebuffer;
+   struct pipe_framebuffer_state *cso = &ice->state.framebuffer.base;
 
    if (cso->width == 0 || cso->height == 0)
       return false;
 
    for (unsigned i = 0; i < cso->nr_cbufs; i++) {
-      const struct iris_surface *surf = (void *)cso->cbufs[i];
+      const struct iris_resource *res = (void *)cso->cbufs[i].texture;
+      if (!res)
+         continue;
 
-      if (surf) {
-         const struct iris_resource *res = (void *)surf->base.texture;
+      pixel_size += intel_calculate_surface_pixel_size(&res->surf);
 
-         pixel_size += intel_calculate_surface_pixel_size(&res->surf);
+      /* XXX - Pessimistic, in some cases it might be helpful to neglect
+         *       aux surface traffic.
+         */
+      if (ice->state.draw_aux_usage[i]) {
+         pixel_size += intel_calculate_surface_pixel_size(&res->aux.surf);
 
-         /* XXX - Pessimistic, in some cases it might be helpful to neglect
-          *       aux surface traffic.
-          */
-         if (ice->state.draw_aux_usage[i]) {
-            pixel_size += intel_calculate_surface_pixel_size(&res->aux.surf);
-            pixel_size += intel_calculate_surface_pixel_size(&res->aux.extra_aux.surf);
+         if (isl_aux_usage_has_ccs(res->aux.usage)) {
+            pixel_size += DIV_ROUND_UP(intel_calculate_surface_pixel_size(
+                                          &res->surf), aux_scale);
          }
       }
    }
 
-   if (cso->zsbuf) {
+   if (cso->zsbuf.texture) {
       struct iris_resource *zres;
       struct iris_resource *sres;
-      iris_get_depth_stencil_resources(cso->zsbuf->texture, &zres, &sres);
+      iris_get_depth_stencil_resources(cso->zsbuf.texture, &zres, &sres);
 
       if (zres) {
          pixel_size += intel_calculate_surface_pixel_size(&zres->surf);
@@ -6505,9 +6656,13 @@ calculate_tile_dimensions(struct iris_context *ice,
          /* XXX - Pessimistic, in some cases it might be helpful to neglect
           *       aux surface traffic.
           */
-         if (iris_resource_level_has_hiz(devinfo, zres, cso->zsbuf->u.tex.level)) {
+         if (zres->aux.usage != ISL_AUX_USAGE_NONE) {
             pixel_size += intel_calculate_surface_pixel_size(&zres->aux.surf);
-            pixel_size += intel_calculate_surface_pixel_size(&zres->aux.extra_aux.surf);
+
+            if (isl_aux_usage_has_ccs(zres->aux.usage)) {
+               pixel_size += DIV_ROUND_UP(intel_calculate_surface_pixel_size(
+                                             &zres->surf), aux_scale);
+            }
          }
       }
 
@@ -6555,24 +6710,21 @@ iris_preemption_streamout_wa(struct iris_context *ice,
 }
 
 static void
-shader_program_needs_wa_14015055625(struct iris_context *ice,
-                                    struct iris_batch *batch,
-                                    const struct brw_stage_prog_data *prog_data,
-                                    gl_shader_stage stage,
-                                    bool *program_needs_wa_14015055625)
+shader_program_uses_primitive_id(struct iris_context *ice,
+                                 struct iris_batch *batch,
+                                 struct iris_compiled_shader *shader,
+                                 mesa_shader_stage stage,
+                                 bool *uses_primitive_id)
 {
-   if (!intel_needs_workaround(batch->screen->devinfo, 14015055625))
-      return;
-
    switch (stage) {
    case MESA_SHADER_TESS_CTRL: {
-      struct brw_tcs_prog_data *tcs_prog_data = (void *) prog_data;
-      *program_needs_wa_14015055625 |= tcs_prog_data->include_primitive_id;
+      struct iris_tcs_data *tcs_data = iris_tcs_data(shader);
+      *uses_primitive_id |= tcs_data->include_primitive_id;
       break;
    }
    case MESA_SHADER_TESS_EVAL: {
-      struct brw_tes_prog_data *tes_prog_data = (void *) prog_data;
-      *program_needs_wa_14015055625 |= tes_prog_data->include_primitive_id;
+      struct iris_tes_data *tes_data = iris_tes_data(shader);
+      *uses_primitive_id |= tes_data->include_primitive_id;
       break;
    }
    default:
@@ -6581,11 +6733,10 @@ shader_program_needs_wa_14015055625(struct iris_context *ice,
 
    struct iris_compiled_shader *gs_shader =
       ice->shaders.prog[MESA_SHADER_GEOMETRY];
-   const struct brw_gs_prog_data *gs_prog_data =
-      gs_shader ? (void *) gs_shader->prog_data : NULL;
+   const struct iris_gs_data *gs_data =
+      gs_shader ? iris_gs_data(gs_shader) : NULL;
 
-   *program_needs_wa_14015055625 |=
-      gs_prog_data && gs_prog_data->include_primitive_id;
+   *uses_primitive_id |= gs_data && gs_data->include_primitive_id;
 }
 
 static void
@@ -6596,7 +6747,8 @@ emit_wa_18020335297_dummy_draw(struct iris_batch *batch)
       vfg.DistributionMode = RR_STRICT;
    }
    iris_emit_cmd(batch, GENX(3DSTATE_VF), vf) {
-      vf.GeometryDistributionEnable = true;
+      vf.GeometryDistributionEnable =
+         batch->screen->driconf.enable_vf_distribution;
    }
 #endif
 
@@ -6669,10 +6821,165 @@ emit_wa_18020335297_dummy_draw(struct iris_batch *batch)
    }
 }
 
+#if INTEL_WA_14024997852_GFX_VER
+static void
+setup_ff_mode_autostrip(struct iris_context *ice,
+                        struct iris_batch *batch,
+                        bool enable)
+{
+   struct mi_builder b;
+   mi_builder_init(&b, batch->screen->devinfo, batch);
+   mi_builder_set_mocs(&b, isl_mocs(&batch->screen->isl_dev, 0, false));
+   mi_builder_set_write_check(&b, true);
+
+   mi_set_autostrip_state(&b, enable);
+}
+#endif
+
+static void
+setup_autostrip_state(struct iris_context *ice,
+                      struct iris_batch *batch,
+                      bool enable)
+{
+#if INTEL_WA_14024997852_GFX_VER
+   if (ice->state.autostrip_state != enable) {
+      iris_emit_pipe_control_flush(batch,
+                                   "Wa_14024997852",
+                                   PIPE_CONTROL_CS_STALL);
+      /* VF */
+      iris_emit_reg(batch, GENX(VFL_SCRATCH_PAD), vfl) {
+         vfl.AutostripDisable = !enable;
+         vfl.PartialAutostripDisable = !enable;
+         vfl.AutostripDisableMask = true;
+         vfl.PartialAutostripDisableMask = true;
+      }
+      /* TE and Mesh. */
+      setup_ff_mode_autostrip(ice, batch, enable);
+
+      ice->state.autostrip_state = enable;
+   }
+#endif
+}
+
+static void
+iris_emit_binding_tables(struct iris_context *ice, struct iris_batch *batch,
+                         uint64_t stage_dirty)
+{
+   struct iris_binder *binder = &ice->state.binder;
+
+   for (int stage = 0; stage <= MESA_SHADER_FRAGMENT; stage++) {
+      if (stage_dirty & (IRIS_STAGE_DIRTY_BINDINGS_VS << stage)) {
+         iris_populate_binding_table(ice, batch, stage, false);
+      }
+
+      /* Gfx9 requires 3DSTATE_BINDING_TABLE_POINTERS_XS to be re-emitted
+       * in order to commit constants.  TODO: Investigate "Disable Gather
+       * at Set Shader" to go back to legacy mode...
+       */
+      if (stage_dirty & ((IRIS_STAGE_DIRTY_BINDINGS_VS |
+                          (GFX_VER == 9 ? IRIS_STAGE_DIRTY_CONSTANTS_VS : 0))
+                            << stage)) {
+         iris_emit_cmd(batch, GENX(3DSTATE_BINDING_TABLE_POINTERS_VS), ptr) {
+            ptr._3DCommandSubOpcode = 38 + stage;
+            ptr.PointertoVSBindingTable =
+               binder->bt_offset[stage] >> IRIS_BT_OFFSET_SHIFT;
+         }
+      }
+
+      if (stage_dirty & (IRIS_STAGE_DIRTY_SAMPLER_STATES_VS << stage) &&
+          ice->shaders.prog[stage]) {
+         iris_upload_sampler_states(ice, stage);
+
+         struct iris_shader_state *shs = &ice->state.shaders[stage];
+         struct pipe_resource *res = shs->sampler_table.res;
+         if (res)
+            iris_use_pinned_bo(batch, iris_resource_bo(res), false,
+                              IRIS_DOMAIN_NONE);
+
+         iris_emit_cmd(batch, GENX(3DSTATE_SAMPLER_STATE_POINTERS_VS), ptr) {
+            ptr._3DCommandSubOpcode = 43 + stage;
+            ptr.PointertoVSSamplerState = shs->sampler_table.offset;
+         }
+      }
+   }
+}
+
+static void
+iris_emit_push_constants(struct iris_context *ice, struct iris_batch *batch,
+                         uint64_t dirty, uint64_t stage_dirty)
+{
+   /* Wa_1604061319
+    *
+    *    3DSTATE_CONSTANT_* needs to be programmed before BTP_*
+    *
+    * Testing shows that all the 3DSTATE_CONSTANT_XS need to be emitted if
+    * any stage has a dirty binding table.
+    */
+   const bool emit_const_wa = INTEL_NEEDS_WA_1604061319 &&
+      ((dirty & IRIS_DIRTY_RENDER_BUFFER) ||
+       (stage_dirty & IRIS_ALL_STAGE_DIRTY_BINDINGS_FOR_RENDER));
+
+#if GFX_VER >= 12
+   uint32_t nobuffer_stages = 0;
+#endif
+
+   for (int stage = 0; stage <= MESA_SHADER_FRAGMENT; stage++) {
+      if (!(stage_dirty & (IRIS_STAGE_DIRTY_CONSTANTS_VS << stage)) &&
+          !emit_const_wa)
+         continue;
+
+      struct iris_shader_state *shs = &ice->state.shaders[stage];
+      struct iris_compiled_shader *shader = ice->shaders.prog[stage];
+
+      if (!shader)
+         continue;
+
+      if (shs->sysvals_need_upload)
+         upload_sysvals(ice, stage, NULL);
+
+      struct push_bos push_bos = {};
+      setup_constant_buffers(ice, batch, stage, &push_bos);
+
+#if GFX_VER >= 12
+      /* If this stage doesn't have any push constants, emit it later in a
+       * single CONSTANT_ALL packet with all the other stages.
+       */
+      if (push_bos.buffer_count == 0) {
+         nobuffer_stages |= 1 << stage;
+         continue;
+      }
+
+      /* The Constant Buffer Read Length field from 3DSTATE_CONSTANT_ALL
+       * contains only 5 bits, so we can only use it for buffers smaller than
+       * 32.
+       *
+       * According to Wa_16011448509, Gfx12.0 misinterprets some address bits
+       * in 3DSTATE_CONSTANT_ALL.  It should still be safe to use the command
+       * for disabling stages, where all address bits are zero.  However, we
+       * can't safely use it for general buffers with arbitrary addresses.
+       * Just fall back to the individual 3DSTATE_CONSTANT_XS commands in that
+       * case.
+       */
+      if (push_bos.max_length < 32 && GFX_VERx10 > 120) {
+         emit_push_constant_packet_all(ice, batch, 1 << stage, &push_bos);
+         continue;
+      }
+#endif
+      emit_push_constant_packets(ice, batch, stage, &push_bos);
+   }
+
+#if GFX_VER >= 12
+   if (nobuffer_stages)
+      /* Wa_16011448509: all address bits are zero */
+      emit_push_constant_packet_all(ice, batch, nobuffer_stages, NULL);
+#endif
+}
+
 static void
 iris_upload_dirty_render_state(struct iris_context *ice,
                                struct iris_batch *batch,
-                               const struct pipe_draw_info *draw)
+                               const struct pipe_draw_info *draw,
+                               bool skip_vb_params)
 {
    struct iris_screen *screen = batch->screen;
    struct iris_border_color_pool *border_color_pool =
@@ -6683,6 +6990,14 @@ iris_upload_dirty_render_state(struct iris_context *ice,
        ice->shaders.prog[MESA_SHADER_TESS_EVAL])
       ice->state.stage_dirty |= IRIS_STAGE_DIRTY_TES;
 
+   /* Reprogram SF_CLIP & CC_STATE together. This reproduces the windows driver programming.
+    * Since blorp disables 3DSTATE_CLIP::ClipEnable and dirties CC_STATE, this takes care of
+    * Wa_14016820455 which requires SF_CLIP to be reprogrammed whenever
+    * 3DSTATE_CLIP::ClipEnable is enabled.
+    */
+   if (ice->state.dirty & (IRIS_DIRTY_CC_VIEWPORT | IRIS_DIRTY_SF_CL_VIEWPORT))
+      ice->state.dirty |= IRIS_DIRTY_CC_VIEWPORT | IRIS_DIRTY_SF_CL_VIEWPORT;
+
    uint64_t dirty = ice->state.dirty;
    uint64_t stage_dirty = ice->state.stage_dirty;
 
@@ -6691,9 +7006,30 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       return;
 
    struct iris_genx_state *genx = ice->state.genx;
-   struct iris_binder *binder = &ice->state.binder;
-   struct brw_wm_prog_data *wm_prog_data = (void *)
-      ice->shaders.prog[MESA_SHADER_FRAGMENT]->prog_data;
+   struct iris_fs_data *fs_data =
+      iris_fs_data(ice->shaders.prog[MESA_SHADER_FRAGMENT]);
+
+   /* Wa_14024997852: When Draw Cut Index or primitive id is enabled
+    * and topology is tri list, we need to toggle autostrip.
+    *
+    * Note that we do not take primitive id in to account because it
+    * is mentioned only in xe2 clone of this wa and autostrip has been
+    * disabled globally on xe2 (+xe3 a0) by kernel due to 14021490052
+    * workaround.
+    */
+   if (intel_needs_workaround(batch->screen->devinfo, 14024997852) &&
+       dirty & (IRIS_DIRTY_VF | IRIS_DIRTY_VF_TOPOLOGY)) {
+      bool tri_list_topology =
+         translate_prim_type(draw->mode, ice->state.vertices_per_patch) ==
+         _3DPRIM_TRILIST;
+
+      /* Enable autostrip unless having triangle list topology and
+       * IndexedDrawCutIndexEnable (only used on primitive_restart).
+       */
+      setup_autostrip_state(ice, batch,
+                            tri_list_topology &&
+                            draw->primitive_restart);
+   }
 
    /* When MSAA is enabled, instead of using BLENDFACTOR_ZERO use
     * CONST_COLOR, CONST_ALPHA and supply zero by using blend constants.
@@ -6701,7 +7037,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
    bool needs_wa_14018912822 =
       screen->driconf.intel_enable_wa_14018912822 &&
       intel_needs_workaround(batch->screen->devinfo, 14018912822) &&
-      util_framebuffer_get_num_samples(&ice->state.framebuffer) > 1;
+      util_framebuffer_get_num_samples(&ice->state.framebuffer.base) > 1;
 
    if (dirty & IRIS_DIRTY_CC_VIEWPORT) {
       const struct iris_rasterizer_state *cso_rast = ice->state.cso_rast;
@@ -6770,13 +7106,19 @@ iris_upload_dirty_render_state(struct iris_context *ice,
    }
 
    if (dirty & IRIS_DIRTY_SF_CL_VIEWPORT) {
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
+      int32_t x_min, y_min, x_max, y_max;
       uint32_t sf_cl_vp_address;
       uint32_t *vp_map =
          stream_state(batch, ice->state.dynamic_uploader,
                       &ice->state.last_res.sf_cl_vp,
                       4 * ice->state.num_viewports *
                       GENX(SF_CLIP_VIEWPORT_length), 64, &sf_cl_vp_address);
+
+      x_min = ice->state.render_area.x;
+      y_min = ice->state.render_area.y;
+      x_max = ice->state.render_area.width;
+      y_max = ice->state.render_area.height;
 
       for (unsigned i = 0; i < ice->state.num_viewports; i++) {
          const struct pipe_viewport_state *state = &ice->state.viewports[i];
@@ -6787,7 +7129,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
          float vp_ymin = viewport_extent(state, 1, -1.0f);
          float vp_ymax = viewport_extent(state, 1,  1.0f);
 
-         intel_calculate_guardband_size(0, cso_fb->width, 0, cso_fb->height,
+         intel_calculate_guardband_size(x_min, x_max, y_min, y_max,
                                         state->scale[0], state->scale[1],
                                         state->translate[0], state->translate[1],
                                         &gb_xmin, &gb_xmax, &gb_ymin, &gb_ymax);
@@ -6820,40 +7162,24 @@ iris_upload_dirty_render_state(struct iris_context *ice,
    if (dirty & IRIS_DIRTY_URB) {
       for (int i = MESA_SHADER_VERTEX; i <= MESA_SHADER_GEOMETRY; i++) {
          if (!ice->shaders.prog[i]) {
-            ice->shaders.urb.size[i] = 1;
+            ice->shaders.urb.cfg.size[i] = 1;
          } else {
-            struct brw_vue_prog_data *vue_prog_data =
-               (void *) ice->shaders.prog[i]->prog_data;
-            ice->shaders.urb.size[i] = vue_prog_data->urb_entry_size;
+            struct iris_vue_data *vue_data =
+               iris_vue_data(ice->shaders.prog[i]);
+            ice->shaders.urb.cfg.size[i] = vue_data->urb_entry_size;
          }
-         assert(ice->shaders.urb.size[i] != 0);
+         assert(ice->shaders.urb.cfg.size[i] != 0);
       }
 
-      intel_get_urb_config(screen->devinfo,
-                           screen->l3_config_3d,
-                           ice->shaders.prog[MESA_SHADER_TESS_EVAL] != NULL,
-                           ice->shaders.prog[MESA_SHADER_GEOMETRY] != NULL,
-                           ice->shaders.urb.size,
-                           ice->shaders.urb.entries,
-                           ice->shaders.urb.start,
-                           &ice->state.urb_deref_block_size,
-                           &ice->shaders.urb.constrained);
-
-      for (int i = MESA_SHADER_VERTEX; i <= MESA_SHADER_GEOMETRY; i++) {
-         iris_emit_cmd(batch, GENX(3DSTATE_URB_VS), urb) {
-            urb._3DCommandSubOpcode += i;
-            urb.VSURBStartingAddress     = ice->shaders.urb.start[i];
-            urb.VSURBEntryAllocationSize = ice->shaders.urb.size[i] - 1;
-            urb.VSNumberofURBEntries     = ice->shaders.urb.entries[i];
-         }
-      }
+      genX(emit_urb_config)(batch,
+                            ice->shaders.prog[MESA_SHADER_TESS_EVAL] != NULL,
+                            ice->shaders.prog[MESA_SHADER_GEOMETRY] != NULL);
    }
 
    if (dirty & IRIS_DIRTY_BLEND_STATE) {
       struct iris_blend_state *cso_blend = ice->state.cso_blend;
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
       struct iris_depth_stencil_alpha_state *cso_zsa = ice->state.cso_zsa;
-      const int header_dwords = GENX(BLEND_STATE_length);
 
       bool color_blend_zero = false;
       bool alpha_blend_zero = false;
@@ -6869,11 +7195,11 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       uint32_t *blend_map =
          stream_state(batch, ice->state.dynamic_uploader,
                       &ice->state.last_res.blend,
-                      4 * (header_dwords + rt_dwords), 64, &blend_offset);
+                      96, 64, &blend_offset);
 
       /* Copy of blend entries for merging dynamic changes. */
-      uint32_t blend_entries[4 * rt_dwords];
-      memcpy(blend_entries, &cso_blend->blend_state[1], sizeof(blend_entries));
+      uint32_t blend_entries[rt_dwords];
+      typed_memcpy(blend_entries, &cso_blend->blend_state[1], rt_dwords);
 
       unsigned cbufs = MAX2(cso_fb->nr_cbufs, 1);
 
@@ -6909,11 +7235,11 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       /* Blend constants modified for Wa_14018912822. */
       if (ice->state.color_blend_zero != color_blend_zero) {
          ice->state.color_blend_zero = color_blend_zero;
-         ice->state.dirty |= IRIS_DIRTY_COLOR_CALC_STATE;
+         dirty |= IRIS_DIRTY_COLOR_CALC_STATE;
       }
       if (ice->state.alpha_blend_zero != alpha_blend_zero) {
          ice->state.alpha_blend_zero = alpha_blend_zero;
-         ice->state.dirty |= IRIS_DIRTY_COLOR_CALC_STATE;
+         dirty |= IRIS_DIRTY_COLOR_CALC_STATE;
       }
 
       uint32_t blend_state_header;
@@ -6923,7 +7249,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       }
 
       blend_map[0] = blend_state_header | cso_blend->blend_state[0];
-      memcpy(&blend_map[1], blend_entries, 4 * rt_dwords);
+      typed_memcpy(&blend_map[1], blend_entries, rt_dwords);
 
       iris_emit_cmd(batch, GENX(3DSTATE_BLEND_STATE_POINTERS), ptr) {
          ptr.BlendStatePointer = blend_offset;
@@ -6966,7 +7292,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
 
 #if GFX_VERx10 == 125
    if (dirty & (IRIS_DIRTY_RENDER_BUFFER | IRIS_DIRTY_DEPTH_BUFFER)) {
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
       unsigned tile_width, tile_height;
 
       ice->state.use_tbimr = batch->screen->driconf.enable_tbimr &&
@@ -6991,87 +7317,8 @@ iris_upload_dirty_render_state(struct iris_context *ice,
    }
 #endif
 
-   /* Wa_1604061319
-    *
-    *    3DSTATE_CONSTANT_* needs to be programmed before BTP_*
-    *
-    * Testing shows that all the 3DSTATE_CONSTANT_XS need to be emitted if
-    * any stage has a dirty binding table.
-    */
-   const bool emit_const_wa = GFX_VER >= 11 &&
-      ((dirty & IRIS_DIRTY_RENDER_BUFFER) ||
-       (stage_dirty & IRIS_ALL_STAGE_DIRTY_BINDINGS_FOR_RENDER));
-
-#if GFX_VER >= 12
-   uint32_t nobuffer_stages = 0;
-#endif
-
-   for (int stage = 0; stage <= MESA_SHADER_FRAGMENT; stage++) {
-      if (!(stage_dirty & (IRIS_STAGE_DIRTY_CONSTANTS_VS << stage)) &&
-          !emit_const_wa)
-         continue;
-
-      struct iris_shader_state *shs = &ice->state.shaders[stage];
-      struct iris_compiled_shader *shader = ice->shaders.prog[stage];
-
-      if (!shader)
-         continue;
-
-      if (shs->sysvals_need_upload)
-         upload_sysvals(ice, stage, NULL);
-
-      struct push_bos push_bos = {};
-      setup_constant_buffers(ice, batch, stage, &push_bos);
-
-#if GFX_VER >= 12
-      /* If this stage doesn't have any push constants, emit it later in a
-       * single CONSTANT_ALL packet with all the other stages.
-       */
-      if (push_bos.buffer_count == 0) {
-         nobuffer_stages |= 1 << stage;
-         continue;
-      }
-
-      /* The Constant Buffer Read Length field from 3DSTATE_CONSTANT_ALL
-       * contains only 5 bits, so we can only use it for buffers smaller than
-       * 32.
-       *
-       * According to Wa_16011448509, Gfx12.0 misinterprets some address bits
-       * in 3DSTATE_CONSTANT_ALL.  It should still be safe to use the command
-       * for disabling stages, where all address bits are zero.  However, we
-       * can't safely use it for general buffers with arbitrary addresses.
-       * Just fall back to the individual 3DSTATE_CONSTANT_XS commands in that
-       * case.
-       */
-      if (push_bos.max_length < 32 && GFX_VERx10 > 120) {
-         emit_push_constant_packet_all(ice, batch, 1 << stage, &push_bos);
-         continue;
-      }
-#endif
-      emit_push_constant_packets(ice, batch, stage, &push_bos);
-   }
-
-#if GFX_VER >= 12
-   if (nobuffer_stages)
-      /* Wa_16011448509: all address bits are zero */
-      emit_push_constant_packet_all(ice, batch, nobuffer_stages, NULL);
-#endif
-
-   for (int stage = 0; stage <= MESA_SHADER_FRAGMENT; stage++) {
-      /* Gfx9 requires 3DSTATE_BINDING_TABLE_POINTERS_XS to be re-emitted
-       * in order to commit constants.  TODO: Investigate "Disable Gather
-       * at Set Shader" to go back to legacy mode...
-       */
-      if (stage_dirty & ((IRIS_STAGE_DIRTY_BINDINGS_VS |
-                          (GFX_VER == 9 ? IRIS_STAGE_DIRTY_CONSTANTS_VS : 0))
-                            << stage)) {
-         iris_emit_cmd(batch, GENX(3DSTATE_BINDING_TABLE_POINTERS_VS), ptr) {
-            ptr._3DCommandSubOpcode = 38 + stage;
-            ptr.PointertoVSBindingTable =
-               binder->bt_offset[stage] >> IRIS_BT_OFFSET_SHIFT;
-         }
-      }
-   }
+   iris_emit_push_constants(ice, batch, dirty, stage_dirty);
+   iris_emit_binding_tables(ice, batch, stage_dirty);
 
    if (GFX_VER >= 11 && (dirty & IRIS_DIRTY_RENDER_BUFFER)) {
       // XXX: we may want to flag IRIS_DIRTY_MULTISAMPLE (or SAMPLE_MASK?)
@@ -7092,42 +7339,35 @@ iris_upload_dirty_render_state(struct iris_context *ice,
    }
 
    if (dirty & IRIS_DIRTY_RENDER_BUFFER)
-      trace_framebuffer_state(&batch->trace, NULL, &ice->state.framebuffer);
-
-   for (int stage = 0; stage <= MESA_SHADER_FRAGMENT; stage++) {
-      if (stage_dirty & (IRIS_STAGE_DIRTY_BINDINGS_VS << stage)) {
-         iris_populate_binding_table(ice, batch, stage, false);
-      }
-   }
-
-   for (int stage = 0; stage <= MESA_SHADER_FRAGMENT; stage++) {
-      if (!(stage_dirty & (IRIS_STAGE_DIRTY_SAMPLER_STATES_VS << stage)) ||
-          !ice->shaders.prog[stage])
-         continue;
-
-      iris_upload_sampler_states(ice, stage);
-
-      struct iris_shader_state *shs = &ice->state.shaders[stage];
-      struct pipe_resource *res = shs->sampler_table.res;
-      if (res)
-         iris_use_pinned_bo(batch, iris_resource_bo(res), false,
-                            IRIS_DOMAIN_NONE);
-
-      iris_emit_cmd(batch, GENX(3DSTATE_SAMPLER_STATE_POINTERS_VS), ptr) {
-         ptr._3DCommandSubOpcode = 43 + stage;
-         ptr.PointertoVSSamplerState = shs->sampler_table.offset;
-      }
-   }
+      trace_framebuffer_state(&batch->trace, NULL, &ice->state.framebuffer.base);
 
    if (ice->state.need_border_colors)
       iris_use_pinned_bo(batch, border_color_pool->bo, false, IRIS_DOMAIN_NONE);
 
    if (dirty & IRIS_DIRTY_MULTISAMPLE) {
+#if INTEL_WA_14024015672_GFX_VER
+      /* With Wa_14024015672, RHWO is initially disabled. We enable it for MSAA
+       * draws and disable for single sample  unless explicitly disabled via
+       * drirc key.
+       */
+      bool rhwo_disabled =
+         intel_needs_workaround(screen->devinfo, 14024015672) &&
+         (ice->state.framebuffer.base.samples == 1 ||
+          screen->driconf.intel_enable_wa_14024015672_msaa);
+      if (batch->ice->state.rhwo_disabled != rhwo_disabled) {
+         iris_emit_pipe_control_flush(batch, "RHWO state change",
+                                      PIPE_CONTROL_RENDER_TARGET_FLUSH |
+                                      (GFX_VERx10 >= 125 ? 0 : PIPE_CONTROL_CS_STALL));
+         batch->screen->vtbl.disable_rhwo_optimization(
+            batch, rhwo_disabled);
+      }
+#endif
+
       iris_emit_cmd(batch, GENX(3DSTATE_MULTISAMPLE), ms) {
          ms.PixelLocation =
             ice->state.cso_rast->half_pixel_center ? CENTER : UL_CORNER;
-         if (ice->state.framebuffer.samples > 0)
-            ms.NumberofMultisamples = ffs(ice->state.framebuffer.samples) - 1;
+         if (ice->state.framebuffer.base.samples > 0)
+            ms.NumberofMultisamples = ffs(ice->state.framebuffer.base.samples) - 1;
       }
    }
 
@@ -7138,20 +7378,17 @@ iris_upload_dirty_render_state(struct iris_context *ice,
    }
 
 #if GFX_VERx10 >= 125
-   /* This is only used on >= gfx125 for dynamic 3DSTATE_TE emission
-    * related workarounds.
+   /* This is only used on >= gfx125 for dynamic 3DSTATE_TE and
+    * 3DSTATE_VFG emission related workarounds.
     */
-   bool program_needs_wa_14015055625 = false;
-#endif
+   bool program_uses_primitive_id = false;
 
-#if INTEL_WA_14015055625_GFX_VER
-   /* Check if FS stage will use primitive ID overrides for Wa_14015055625. */
-   const struct brw_vue_map *last_vue_map =
-      &brw_vue_prog_data(ice->shaders.last_vue_shader->prog_data)->vue_map;
-   if ((wm_prog_data->inputs & VARYING_BIT_PRIMITIVE_ID) &&
-       last_vue_map->varying_to_slot[VARYING_SLOT_PRIMITIVE_ID] == -1 &&
-       intel_needs_workaround(batch->screen->devinfo, 14015055625)) {
-      program_needs_wa_14015055625 = true;
+   /* Check if FS stage will use primitive ID overrides. */
+   const struct intel_vue_map *last_vue_map =
+      &iris_vue_data(ice->shaders.last_vue_shader)->vue_map;
+   if ((fs_data->inputs & VARYING_BIT_PRIMITIVE_ID) &&
+       last_vue_map->varying_to_slot[VARYING_SLOT_PRIMITIVE_ID] == -1) {
+      program_uses_primitive_id = true;
    }
 #endif
 
@@ -7162,32 +7399,36 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       struct iris_compiled_shader *shader = ice->shaders.prog[stage];
 
       if (shader) {
-         struct brw_stage_prog_data *prog_data = shader->prog_data;
          struct iris_resource *cache = (void *) shader->assembly.res;
          iris_use_pinned_bo(batch, cache->bo, false, IRIS_DOMAIN_NONE);
 
          uint32_t scratch_addr =
-            pin_scratch_space(ice, batch, prog_data, stage);
+            pin_scratch_space(ice, batch, shader, stage);
 
-#if INTEL_WA_14015055625_GFX_VER
-         shader_program_needs_wa_14015055625(ice, batch, prog_data, stage,
-                                             &program_needs_wa_14015055625);
+#if GFX_VERx10 >= 125
+         shader_program_uses_primitive_id(ice, batch, shader, stage,
+                                          &program_uses_primitive_id);
 #endif
 
          if (stage == MESA_SHADER_FRAGMENT) {
             UNUSED struct iris_rasterizer_state *cso = ice->state.cso_rast;
-            struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+            struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
 
             uint32_t ps_state[GENX(3DSTATE_PS_length)] = {0};
             _iris_pack_command(batch, GENX(3DSTATE_PS), ps_state, ps) {
+#if GFX_VER >= 9
+               struct brw_fs_prog_data *fs_prog_data = brw_fs_prog_data(shader->brw_prog_data);
+#else
+               struct elk_fs_prog_data *fs_prog_data = elk_fs_prog_data(shader->elk_prog_data);
+#endif
                intel_set_ps_dispatch_state(&ps, batch->screen->devinfo,
-                                           wm_prog_data, util_framebuffer_get_num_samples(cso_fb),
-                                           0 /* msaa_flags */);
+                                           fs_prog_data, util_framebuffer_get_num_samples(cso_fb),
+                                           0 /* fs_config */);
 
 #if GFX_VER == 12
-               assert(wm_prog_data->dispatch_multi == 0 ||
-                      (wm_prog_data->dispatch_multi == 16 && wm_prog_data->max_polygons == 2));
-               ps.DualSIMD8DispatchEnable = wm_prog_data->dispatch_multi;
+               assert(fs_data->dispatch_multi == 0 ||
+                      (fs_data->dispatch_multi == 16 && fs_data->max_polygons == 2));
+               ps.DualSIMD8DispatchEnable = fs_data->dispatch_multi;
                /* XXX - No major improvement observed from enabling
                 *       overlapping subspans, but it could be helpful
                 *       in theory when the requirements listed on the
@@ -7196,26 +7437,42 @@ iris_upload_dirty_render_state(struct iris_context *ice,
                ps.OverlappingSubspansEnable = false;
 #endif
 
+#if GFX_VER >= 9
                ps.DispatchGRFStartRegisterForConstantSetupData0 =
-                  brw_wm_prog_data_dispatch_grf_start_reg(wm_prog_data, ps, 0);
+                  brw_fs_prog_data_dispatch_grf_start_reg(fs_prog_data, ps, 0);
                ps.DispatchGRFStartRegisterForConstantSetupData1 =
-                  brw_wm_prog_data_dispatch_grf_start_reg(wm_prog_data, ps, 1);
+                  brw_fs_prog_data_dispatch_grf_start_reg(fs_prog_data, ps, 1);
 #if GFX_VER < 20
                ps.DispatchGRFStartRegisterForConstantSetupData2 =
-                  brw_wm_prog_data_dispatch_grf_start_reg(wm_prog_data, ps, 2);
+                  brw_fs_prog_data_dispatch_grf_start_reg(fs_prog_data, ps, 2);
 #endif
 
                ps.KernelStartPointer0 = KSP(shader) +
-                  brw_wm_prog_data_prog_offset(wm_prog_data, ps, 0);
+                  brw_fs_prog_data_prog_offset(fs_prog_data, ps, 0);
                ps.KernelStartPointer1 = KSP(shader) +
-                  brw_wm_prog_data_prog_offset(wm_prog_data, ps, 1);
+                  brw_fs_prog_data_prog_offset(fs_prog_data, ps, 1);
 #if GFX_VER < 20
                ps.KernelStartPointer2 = KSP(shader) +
-                  brw_wm_prog_data_prog_offset(wm_prog_data, ps, 2);
+                  brw_fs_prog_data_prog_offset(fs_prog_data, ps, 2);
+#endif
+#else
+               ps.DispatchGRFStartRegisterForConstantSetupData0 =
+                  elk_fs_prog_data_dispatch_grf_start_reg(fs_prog_data, ps, 0);
+               ps.DispatchGRFStartRegisterForConstantSetupData1 =
+                  elk_fs_prog_data_dispatch_grf_start_reg(fs_prog_data, ps, 1);
+               ps.DispatchGRFStartRegisterForConstantSetupData2 =
+                  elk_fs_prog_data_dispatch_grf_start_reg(fs_prog_data, ps, 2);
+
+               ps.KernelStartPointer0 = KSP(shader) +
+                  elk_fs_prog_data_prog_offset(fs_prog_data, ps, 0);
+               ps.KernelStartPointer1 = KSP(shader) +
+                  elk_fs_prog_data_prog_offset(fs_prog_data, ps, 1);
+               ps.KernelStartPointer2 = KSP(shader) +
+                  elk_fs_prog_data_prog_offset(fs_prog_data, ps, 2);
 #endif
 
 #if GFX_VERx10 >= 125
-               ps.ScratchSpaceBuffer = scratch_addr >> 4;
+               ps.ScratchSpaceBuffer = scratch_addr >> SCRATCH_SPACE_BUFFER_SHIFT;
 #else
                ps.ScratchSpaceBasePointer =
                   rw_bo(NULL, scratch_addr, IRIS_DOMAIN_NONE);
@@ -7225,18 +7482,18 @@ iris_upload_dirty_render_state(struct iris_context *ice,
             uint32_t psx_state[GENX(3DSTATE_PS_EXTRA_length)] = {0};
             iris_pack_command(GENX(3DSTATE_PS_EXTRA), psx_state, psx) {
 #if GFX_VER >= 9
-               if (!wm_prog_data->uses_sample_mask)
+               if (!fs_data->uses_sample_mask)
                   psx.InputCoverageMaskState  = ICMS_NONE;
-               else if (wm_prog_data->post_depth_coverage)
+               else if (fs_data->post_depth_coverage)
                   psx.InputCoverageMaskState = ICMS_DEPTH_COVERAGE;
-               else if (wm_prog_data->inner_coverage &&
+               else if (fs_data->inner_coverage &&
                         cso->conservative_rasterization)
                   psx.InputCoverageMaskState = ICMS_INNER_CONSERVATIVE;
                else
                   psx.InputCoverageMaskState = ICMS_NORMAL;
 #else
                psx.PixelShaderUsesInputCoverageMask =
-                  wm_prog_data->uses_sample_mask;
+                  fs_data->uses_sample_mask;
 #endif
             }
 
@@ -7251,18 +7508,22 @@ iris_upload_dirty_render_state(struct iris_context *ice,
             uint32_t te_state[GENX(3DSTATE_TE_length)] = { 0 };
             iris_pack_command(GENX(3DSTATE_TE), te_state, te) {
                if (intel_needs_workaround(screen->devinfo, 14015055625) &&
-                   program_needs_wa_14015055625)
+                   program_uses_primitive_id)
                   te.TessellationDistributionMode = TEDMODE_OFF;
                else if (intel_needs_workaround(screen->devinfo, 22012699309))
                   te.TessellationDistributionMode = TEDMODE_RR_STRICT;
                else
                   te.TessellationDistributionMode = TEDMODE_RR_FREE;
+
+               if (!screen->driconf.enable_te_distribution)
+                  te.TessellationDistributionMode = TEDMODE_OFF;
             }
 
             uint32_t ds_state[GENX(3DSTATE_DS_length)] = { 0 };
             iris_pack_command(GENX(3DSTATE_DS), ds_state, ds) {
                if (scratch_addr)
-                  ds.ScratchSpaceBuffer = scratch_addr >> 4;
+                  ds.ScratchSpaceBuffer =
+                     scratch_addr >> SCRATCH_SPACE_BUFFER_SHIFT;
             }
 
             uint32_t *shader_ds = (uint32_t *) shader->derived_data;
@@ -7273,6 +7534,26 @@ iris_upload_dirty_render_state(struct iris_context *ice,
             iris_emit_merge(batch, shader_te, te_state,
                             GENX(3DSTATE_TE_length));
 #endif
+         } else if (stage == MESA_SHADER_GEOMETRY) {
+            const struct iris_rasterizer_state *cso_rast = ice->state.cso_rast;
+
+            uint32_t gs_state[GENX(3DSTATE_GS_length)] = { 0 };
+            iris_pack_command(GENX(3DSTATE_GS), gs_state, gs) {
+               gs.ReorderMode = cso_rast->flatshade_first ? LEADING : TRAILING;
+
+               if (scratch_addr)
+#if GFX_VERx10 >= 125
+                  gs.ScratchSpaceBuffer =
+                     scratch_addr >> SCRATCH_SPACE_BUFFER_SHIFT;
+#else
+                  gs.ScratchSpaceBasePointer =
+                     rw_bo(NULL, scratch_addr, IRIS_DOMAIN_NONE);
+#endif
+            }
+
+            uint32_t *shader_gs = (uint32_t *) shader->derived_data;
+            iris_emit_merge(batch, shader_gs, gs_state,
+                            GENX(3DSTATE_GS_length));
          } else if (scratch_addr) {
             uint32_t *pkt = (uint32_t *) shader->derived_data;
             switch (stage) {
@@ -7285,7 +7566,6 @@ iris_upload_dirty_render_state(struct iris_context *ice,
                MERGE_SCRATCH_ADDR(3DSTATE_DS);
                break;
             }
-            case MESA_SHADER_GEOMETRY:  MERGE_SCRATCH_ADDR(3DSTATE_GS); break;
             }
          } else {
             iris_batch_emit(batch, shader->derived_data,
@@ -7301,6 +7581,15 @@ iris_upload_dirty_render_state(struct iris_context *ice,
          }
       }
    }
+
+#if GFX_VERx10 >= 125
+   /* Inspect program_uses_primitive_id state and dirty VFG if required. */
+   if (intel_needs_workaround(batch->screen->devinfo, 14019166699) &&
+       program_uses_primitive_id != ice->state.uses_primitive_id) {
+      dirty |= IRIS_DIRTY_VFG;
+      ice->state.uses_primitive_id = program_uses_primitive_id;
+   }
+#endif
 
    if (ice->state.streamout_active) {
       if (dirty & IRIS_DIRTY_SO_BUFFERS) {
@@ -7367,7 +7656,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
             ice->state.streamout + GENX(3DSTATE_STREAMOUT_length);
          iris_batch_emit(batch, decl_list, 4 * ((decl_list[0] & 0xff) + 2));
 
-#if GFX_VER >= 11
+#if GFX_VER >= 11 && GFX_VER < 20
          /* ICL PRMs, Volume 2a - Command Reference: Instructions,
           * 3DSTATE_SO_DECL_LIST:
           *
@@ -7456,13 +7745,15 @@ iris_upload_dirty_render_state(struct iris_context *ice,
 
    if (dirty & IRIS_DIRTY_CLIP) {
       struct iris_rasterizer_state *cso_rast = ice->state.cso_rast;
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
 
       bool gs_or_tes = ice->shaders.prog[MESA_SHADER_GEOMETRY] ||
                        ice->shaders.prog[MESA_SHADER_TESS_EVAL];
       bool points_or_lines = cso_rast->fill_mode_point_or_line ||
          (gs_or_tes ? ice->shaders.output_topology_is_points_or_lines
                     : ice->state.prim_is_points_or_lines);
+      const struct intel_vue_map *last =
+         &iris_vue_data(ice->shaders.last_vue_shader)->vue_map;
 
       uint32_t dynamic_clip[GENX(3DSTATE_CLIP_length)];
       iris_pack_command(GENX(3DSTATE_CLIP), &dynamic_clip, cl) {
@@ -7477,9 +7768,10 @@ iris_upload_dirty_render_state(struct iris_context *ice,
          cl.PerspectiveDivideDisable = ice->state.window_space_position;
          cl.ViewportXYClipTestEnable = !points_or_lines;
 
-         cl.NonPerspectiveBarycentricEnable = wm_prog_data->uses_nonperspective_interp_modes;
+         cl.NonPerspectiveBarycentricEnable = fs_data->uses_nonperspective_interp_modes;
 
-         cl.ForceZeroRTAIndexEnable = cso_fb->layers <= 1;
+         cl.ForceZeroRTAIndexEnable = cso_fb->layers <= 1 ||
+                                      !(last->slots_valid & VARYING_BIT_LAYER);
          cl.MaximumVPIndex = ice->state.num_viewports - 1;
       }
       iris_emit_merge(batch, cso_rast->clip, dynamic_clip,
@@ -7498,7 +7790,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
        * "This bit MUST not be set when NUM_MULTISAMPLES > 1 OR
        *  FORCED_SAMPLE_COUNT > 1."
        */
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
       unsigned samples = util_framebuffer_get_num_samples(cso_fb);
       struct iris_rasterizer_state *cso = ice->state.cso_rast;
 
@@ -7518,7 +7810,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
          sf.ViewportTransformEnable = !ice->state.window_space_position;
 
 #if GFX_VER >= 12
-         sf.DerefBlockSize = ice->state.urb_deref_block_size;
+         sf.DerefBlockSize = ice->shaders.urb.cfg.deref_block_size;
 #endif
       }
       iris_emit_merge(batch, cso->sf, dynamic_sf,
@@ -7533,17 +7825,17 @@ iris_upload_dirty_render_state(struct iris_context *ice,
          wm.StatisticsEnable = ice->state.statistics_counters_enabled;
 
          wm.BarycentricInterpolationMode =
-            wm_prog_data_barycentric_modes(wm_prog_data, 0);
+            iris_fs_barycentric_modes(ice->shaders.prog[MESA_SHADER_FRAGMENT], 0);
 
-         if (wm_prog_data->early_fragment_tests)
+         if (fs_data->early_fragment_tests)
             wm.EarlyDepthStencilControl = EDSC_PREPS;
-         else if (wm_prog_data->has_side_effects)
+         else if (fs_data->has_side_effects)
             wm.EarlyDepthStencilControl = EDSC_PSEXEC;
          else
             wm.EarlyDepthStencilControl = EDSC_NORMAL;
 
          /* We could skip this bit if color writes are enabled. */
-         if (wm_prog_data->has_side_effects || wm_prog_data->uses_kill)
+         if (fs_data->has_side_effects || fs_data->uses_kill)
             wm.ForceThreadDispatchEnable = ForceON;
       }
       iris_emit_merge(batch, cso->wm, dynamic_wm, ARRAY_SIZE(cso->wm));
@@ -7586,7 +7878,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
           * undefined anyway, so simply disable blending to avoid the hang.
           */
          pb.ColorBufferBlendEnable = (cso_blend->blend_enables & 1) &&
-            (!cso_blend->dual_color_blending || wm_prog_data->dual_src_blend);
+            (!cso_blend->dual_color_blending || fs_data->dual_src_blend);
       }
 
       iris_emit_merge(batch, cso_blend->ps_blend, dynamic_pb,
@@ -7666,10 +7958,10 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       struct iris_depth_buffer_state *cso_z = &ice->state.genx->depth_buffer;
 
       /* Do not emit the cso yet. We may need to update clear params first. */
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
+      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
       struct iris_resource *zres = NULL, *sres = NULL;
-      if (cso_fb->zsbuf) {
-         iris_get_depth_stencil_resources(cso_fb->zsbuf->texture,
+      if (cso_fb->zsbuf.texture) {
+         iris_get_depth_stencil_resources(cso_fb->zsbuf.texture,
                                           &zres, &sres);
       }
 
@@ -7688,19 +7980,9 @@ iris_upload_dirty_render_state(struct iris_context *ice,
 
       iris_batch_emit(batch, cso_z->packets, sizeof(cso_z->packets));
 
-      /* Wa_14016712196:
-       * Emit depth flush after state that sends implicit depth flush.
-       */
-      if (intel_needs_workaround(batch->screen->devinfo, 14016712196)) {
-         iris_emit_pipe_control_flush(batch, "Wa_14016712196",
-                                      PIPE_CONTROL_DEPTH_CACHE_FLUSH);
-      }
-
-      if (zres)
-         genX(emit_depth_state_workarounds)(ice, batch, &zres->surf);
-
       if (intel_needs_workaround(batch->screen->devinfo, 1408224581) ||
-          intel_needs_workaround(batch->screen->devinfo, 14014097488)) {
+          intel_needs_workaround(batch->screen->devinfo, 14014097488) ||
+          intel_needs_workaround(batch->screen->devinfo, 14016712196)) {
          /* Wa_1408224581
           *
           * Workaround: Gfx12LP Astep only An additional pipe control with
@@ -7708,19 +7990,23 @@ iris_upload_dirty_render_state(struct iris_context *ice,
           * have an additional pipe control after the stencil state whenever
           * the surface state bits of this state is changing).
           *
-          * This also seems sufficient to handle Wa_14014097488.
+          * This also seems sufficient to handle Wa_14014097488 and
+          * Wa_14016712196.
           */
-         iris_emit_pipe_control_write(batch, "WA for stencil state",
+         iris_emit_pipe_control_write(batch, "WA for depth/stencil state",
                                       PIPE_CONTROL_WRITE_IMMEDIATE,
                                       screen->workaround_address.bo,
                                       screen->workaround_address.offset, 0);
       }
+
+      if (zres)
+         genX(emit_depth_state_workarounds)(ice, batch, &zres->surf);
    }
 
    if (dirty & (IRIS_DIRTY_DEPTH_BUFFER | IRIS_DIRTY_WM_DEPTH_STENCIL)) {
       /* Listen for buffer changes, and also write enable changes. */
-      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer;
-      pin_depth_and_stencil_buffers(batch, cso_fb->zsbuf, ice->state.cso_zsa);
+      struct pipe_framebuffer_state *cso_fb = &ice->state.framebuffer.base;
+      pin_depth_and_stencil_buffers(batch, cso_fb->zsbuf.texture, ice->state.cso_zsa);
    }
 
    if (dirty & IRIS_DIRTY_POLYGON_STIPPLE) {
@@ -7758,7 +8044,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       int count = util_bitcount64(ice->state.bound_vertex_buffers);
       uint64_t dynamic_bound = ice->state.bound_vertex_buffers;
 
-      if (ice->state.vs_uses_draw_params) {
+      if (ice->state.vs_uses_draw_params && !skip_vb_params) {
          assert(ice->draw.draw_params.res);
 
          struct iris_vertex_buffer_state *state =
@@ -7784,7 +8070,7 @@ iris_upload_dirty_render_state(struct iris_context *ice,
          count++;
       }
 
-      if (ice->state.vs_uses_derived_draw_params) {
+      if (ice->state.vs_uses_derived_draw_params && !skip_vb_params) {
          struct iris_vertex_buffer_state *state =
             &(ice->state.genx->vertex_buffers[count]);
          pipe_resource_reference(&state->resource,
@@ -7980,19 +8266,19 @@ iris_upload_dirty_render_state(struct iris_context *ice,
    }
 
    if (dirty & IRIS_DIRTY_VF_SGVS) {
-      const struct brw_vs_prog_data *vs_prog_data = (void *)
-         ice->shaders.prog[MESA_SHADER_VERTEX]->prog_data;
+      const struct iris_vs_data *vs_data =
+         iris_vs_data(ice->shaders.prog[MESA_SHADER_VERTEX]);
       struct iris_vertex_element_state *cso = ice->state.cso_vertex_elements;
 
       iris_emit_cmd(batch, GENX(3DSTATE_VF_SGVS), sgv) {
-         if (vs_prog_data->uses_vertexid) {
+         if (vs_data->uses_vertexid) {
             sgv.VertexIDEnable = true;
             sgv.VertexIDComponentNumber = 2;
             sgv.VertexIDElementOffset =
                cso->count - ice->state.vs_needs_edge_flag;
          }
 
-         if (vs_prog_data->uses_instanceid) {
+         if (vs_data->uses_instanceid) {
             sgv.InstanceIDEnable = true;
             sgv.InstanceIDComponentNumber = 3;
             sgv.InstanceIDElementOffset =
@@ -8001,10 +8287,26 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       }
    }
 
+   if (dirty & IRIS_DIRTY_VF_STATISTICS) {
+      iris_emit_cmd(batch, GENX(3DSTATE_VF_STATISTICS), vf) {
+         vf.StatisticsEnable = true;
+      }
+   }
+
    if (dirty & IRIS_DIRTY_VF) {
+#if INTEL_WA_16012775297_GFX_VER
+      /* Emit dummy VF statistics before each 3DSTATE_VF. */
+      if (intel_needs_workaround(batch->screen->devinfo, 16012775297) &&
+          (dirty & IRIS_DIRTY_VF_STATISTICS) == 0) {
+         iris_emit_cmd(batch, GENX(3DSTATE_VF_STATISTICS), vfs) {
+            vfs.StatisticsEnable = true;
+         }
+      }
+#endif
+
       iris_emit_cmd(batch, GENX(3DSTATE_VF), vf) {
 #if GFX_VERx10 >= 125
-         vf.GeometryDistributionEnable = true;
+         vf.GeometryDistributionEnable = screen->driconf.enable_vf_distribution;
 #endif
          if (draw->primitive_restart) {
             vf.IndexedDrawCutIndexEnable = true;
@@ -8016,11 +8318,17 @@ iris_upload_dirty_render_state(struct iris_context *ice,
 #if GFX_VERx10 >= 125
    if (dirty & IRIS_DIRTY_VFG) {
       iris_emit_cmd(batch, GENX(3DSTATE_VFG), vfg) {
-         /* If 3DSTATE_TE: TE Enable == 1 then RR_STRICT else RR_FREE*/
+         /* Gfx12.5: If 3DSTATE_TE: TE Enable == 1 then RR_STRICT else RR_FREE */
          vfg.DistributionMode =
-            ice->shaders.prog[MESA_SHADER_TESS_EVAL] != NULL ? RR_STRICT :
-                                                               RR_FREE;
-         vfg.DistributionGranularity = BatchLevelGranularity;
+#if GFX_VER < 20
+            ice->shaders.prog[MESA_SHADER_TESS_EVAL] == NULL ? RR_FREE :
+#endif
+                                                               RR_STRICT;
+         if (intel_needs_workaround(batch->screen->devinfo, 14019166699) &&
+             program_uses_primitive_id)
+            vfg.DistributionGranularity = InstanceLevelGranularity;
+         else
+            vfg.DistributionGranularity = BatchLevelGranularity;
 #if INTEL_WA_14014851047_GFX_VER
          vfg.GranularityThresholdDisable =
             intel_needs_workaround(batch->screen->devinfo, 14014851047);
@@ -8043,12 +8351,6 @@ iris_upload_dirty_render_state(struct iris_context *ice,
       }
    }
 #endif
-
-   if (dirty & IRIS_DIRTY_VF_STATISTICS) {
-      iris_emit_cmd(batch, GENX(3DSTATE_VF_STATISTICS), vf) {
-         vf.StatisticsEnable = true;
-      }
-   }
 
 #if GFX_VER == 8
    if (dirty & IRIS_DIRTY_PMA_FIX) {
@@ -8147,6 +8449,111 @@ genX(emit_3dprimitive_was)(struct iris_batch *batch,
 #endif
 }
 
+void
+genX(urb_workaround)(struct iris_batch *batch,
+                     const struct intel_urb_config *urb_cfg)
+{
+#if INTEL_NEEDS_WA_16014912113
+   if (intel_urb_setup_changed(urb_cfg, &batch->ice->shaders.last_urb,
+                               MESA_SHADER_TESS_EVAL) &&
+       batch->ice->shaders.last_urb.size[0] != 0) {
+      for (int i = MESA_SHADER_VERTEX; i <= MESA_SHADER_GEOMETRY; i++) {
+#if GFX_VER >= 12
+         iris_emit_cmd(batch, GENX(3DSTATE_URB_ALLOC_VS), urb) {
+            urb._3DCommandSubOpcode += i;
+            urb.VSURBEntryAllocationSize =
+               batch->ice->shaders.last_urb.size[i] - 1;
+            urb.VSURBStartingAddressSlice0 =
+               batch->ice->shaders.last_urb.start[i];
+            urb.VSURBStartingAddressSliceN =
+               batch->ice->shaders.last_urb.start[i];
+            urb.VSNumberofURBEntriesSlice0 = i == 0 ? 256 : 0;
+            urb.VSNumberofURBEntriesSliceN = i == 0 ? 256 : 0;
+         }
+#else
+         iris_emit_cmd(batch, GENX(3DSTATE_URB_VS), urb) {
+            urb._3DCommandSubOpcode += i;
+            urb.VSURBStartingAddress =
+               batch->ice->shaders.last_urb.start[i];
+            urb.VSURBEntryAllocationSize =
+               batch->ice->shaders.last_urb.size[i] - 1;
+            urb.VSNumberofURBEntries = i == 0 ? 256 : 0;
+         }
+#endif
+      }
+      iris_emit_cmd(batch, GENX(PIPE_CONTROL), pc) {
+         pc.HDCPipelineFlushEnable = true;
+      }
+   }
+#endif
+
+   /* Update current urb config. */
+   memcpy(&batch->ice->shaders.last_urb, &batch->ice->shaders.urb.cfg,
+          sizeof(struct intel_urb_config));
+}
+
+static void
+iris_emit_index_buffer(struct iris_context *ice,
+                       struct iris_batch *batch,
+                       const struct pipe_draw_info *draw,
+                       const struct pipe_draw_start_count_bias *sc)
+{
+   unsigned offset;
+
+   if (draw->has_user_indices) {
+      unsigned start_offset = draw->index_size * sc->start;
+
+      u_upload_data_ref(ice->ctx.const_uploader, start_offset,
+                    sc->count * draw->index_size, 4,
+                    (char*)draw->index.user + start_offset,
+                    &offset, &ice->state.last_res.index_buffer);
+      offset -= start_offset;
+   } else {
+      struct iris_resource *res = (void *) draw->index.resource;
+      res->bind_history |= PIPE_BIND_INDEX_BUFFER;
+
+      pipe_resource_reference(&ice->state.last_res.index_buffer,
+                              draw->index.resource);
+      offset = 0;
+
+      iris_emit_buffer_barrier_for(batch, res->bo, IRIS_DOMAIN_VF_READ);
+   }
+
+   struct iris_genx_state *genx = ice->state.genx;
+   struct iris_bo *bo = iris_resource_bo(ice->state.last_res.index_buffer);
+
+   uint32_t ib_packet[GENX(3DSTATE_INDEX_BUFFER_length)];
+   iris_pack_command(GENX(3DSTATE_INDEX_BUFFER), ib_packet, ib) {
+      ib.IndexFormat = draw->index_size >> 1;
+      ib.MOCS = iris_mocs(bo, &batch->screen->isl_dev,
+                          ISL_SURF_USAGE_INDEX_BUFFER_BIT);
+      ib.BufferSize = bo->size - offset;
+      ib.BufferStartingAddress = ro_bo(NULL, bo->address + offset);
+#if GFX_VER >= 12
+      ib.L3BypassDisable       = true;
+#endif
+   }
+
+   if (memcmp(genx->last_index_buffer, ib_packet, sizeof(ib_packet)) != 0) {
+      memcpy(genx->last_index_buffer, ib_packet, sizeof(ib_packet));
+      iris_batch_emit(batch, ib_packet, sizeof(ib_packet));
+      iris_use_pinned_bo(batch, bo, false, IRIS_DOMAIN_VF_READ);
+   }
+
+#if GFX_VER < 11
+   /* The VF cache key only uses 32-bits, see vertex buffer comment above */
+   uint16_t high_bits = bo->address >> 32ull;
+   if (high_bits != ice->state.last_index_bo_high_bits) {
+      iris_emit_pipe_control_flush(batch,
+                                   "workaround: VF cache 32-bit key [IB]",
+                                   PIPE_CONTROL_VF_CACHE_INVALIDATE |
+                                   PIPE_CONTROL_CS_STALL);
+      ice->state.last_index_bo_high_bits = high_bits;
+   }
+#endif
+}
+
+
 static void
 iris_upload_render_state(struct iris_context *ice,
                          struct iris_batch *batch,
@@ -8203,63 +8610,10 @@ iris_upload_render_state(struct iris_context *ice,
       ice->state.stage_dirty |= IRIS_STAGE_DIRTY_TCS;
    }
 
-   iris_upload_dirty_render_state(ice, batch, draw);
+   iris_upload_dirty_render_state(ice, batch, draw, false);
 
-   if (draw->index_size > 0) {
-      unsigned offset;
-
-      if (draw->has_user_indices) {
-         unsigned start_offset = draw->index_size * sc->start;
-
-         u_upload_data(ice->ctx.const_uploader, start_offset,
-                       sc->count * draw->index_size, 4,
-                       (char*)draw->index.user + start_offset,
-                       &offset, &ice->state.last_res.index_buffer);
-         offset -= start_offset;
-      } else {
-         struct iris_resource *res = (void *) draw->index.resource;
-         res->bind_history |= PIPE_BIND_INDEX_BUFFER;
-
-         pipe_resource_reference(&ice->state.last_res.index_buffer,
-                                 draw->index.resource);
-         offset = 0;
-
-         iris_emit_buffer_barrier_for(batch, res->bo, IRIS_DOMAIN_VF_READ);
-      }
-
-      struct iris_genx_state *genx = ice->state.genx;
-      struct iris_bo *bo = iris_resource_bo(ice->state.last_res.index_buffer);
-
-      uint32_t ib_packet[GENX(3DSTATE_INDEX_BUFFER_length)];
-      iris_pack_command(GENX(3DSTATE_INDEX_BUFFER), ib_packet, ib) {
-         ib.IndexFormat = draw->index_size >> 1;
-         ib.MOCS = iris_mocs(bo, &batch->screen->isl_dev,
-                             ISL_SURF_USAGE_INDEX_BUFFER_BIT);
-         ib.BufferSize = bo->size - offset;
-         ib.BufferStartingAddress = ro_bo(NULL, bo->address + offset);
-#if GFX_VER >= 12
-         ib.L3BypassDisable       = true;
-#endif
-      }
-
-      if (memcmp(genx->last_index_buffer, ib_packet, sizeof(ib_packet)) != 0) {
-         memcpy(genx->last_index_buffer, ib_packet, sizeof(ib_packet));
-         iris_batch_emit(batch, ib_packet, sizeof(ib_packet));
-         iris_use_pinned_bo(batch, bo, false, IRIS_DOMAIN_VF_READ);
-      }
-
-#if GFX_VER < 11
-      /* The VF cache key only uses 32-bits, see vertex buffer comment above */
-      uint16_t high_bits = bo->address >> 32ull;
-      if (high_bits != ice->state.last_index_bo_high_bits) {
-         iris_emit_pipe_control_flush(batch,
-                                      "workaround: VF cache 32-bit key [IB]",
-                                      PIPE_CONTROL_VF_CACHE_INVALIDATE |
-                                      PIPE_CONTROL_CS_STALL);
-         ice->state.last_index_bo_high_bits = high_bits;
-      }
-#endif
-   }
+   if (draw->index_size > 0)
+      iris_emit_index_buffer(ice, batch, draw, sc);
 
    if (indirect) {
       struct mi_builder b;
@@ -8401,7 +8755,7 @@ iris_upload_render_state(struct iris_context *ice,
 
    uint32_t count = (sc) ? sc->count : 0;
    count *= draw->instance_count ? draw->instance_count : 1;
-   trace_intel_end_draw(&batch->trace, count);
+   trace_intel_end_draw(&batch->trace, count, 0, 0);
 }
 
 static void
@@ -8462,50 +8816,10 @@ iris_upload_indirect_render_state(struct iris_context *ice,
       ice->state.stage_dirty |= IRIS_STAGE_DIRTY_TCS;
    }
 
-   iris_upload_dirty_render_state(ice, batch, draw);
+   iris_upload_dirty_render_state(ice, batch, draw, false);
 
-   if (draw->index_size > 0) {
-      unsigned offset;
-
-      if (draw->has_user_indices) {
-         unsigned start_offset = draw->index_size * sc->start;
-
-         u_upload_data(ice->ctx.const_uploader, start_offset,
-                       sc->count * draw->index_size, 4,
-                       (char*)draw->index.user + start_offset,
-                       &offset, &ice->state.last_res.index_buffer);
-         offset -= start_offset;
-      } else {
-         struct iris_resource *res = (void *) draw->index.resource;
-         res->bind_history |= PIPE_BIND_INDEX_BUFFER;
-
-         pipe_resource_reference(&ice->state.last_res.index_buffer,
-                                 draw->index.resource);
-         offset = 0;
-
-         iris_emit_buffer_barrier_for(batch, res->bo, IRIS_DOMAIN_VF_READ);
-      }
-
-      struct iris_genx_state *genx = ice->state.genx;
-      struct iris_bo *bo = iris_resource_bo(ice->state.last_res.index_buffer);
-
-      uint32_t ib_packet[GENX(3DSTATE_INDEX_BUFFER_length)];
-      iris_pack_command(GENX(3DSTATE_INDEX_BUFFER), ib_packet, ib) {
-         ib.IndexFormat = draw->index_size >> 1;
-         ib.MOCS = iris_mocs(bo, &batch->screen->isl_dev,
-                             ISL_SURF_USAGE_INDEX_BUFFER_BIT);
-         ib.BufferSize = bo->size - offset;
-         ib.BufferStartingAddress = ro_bo(NULL, bo->address + offset);
-         ib.L3BypassDisable       = true;
-      }
-
-      if (memcmp(genx->last_index_buffer, ib_packet, sizeof(ib_packet)) != 0) {
-          memcpy(genx->last_index_buffer, ib_packet, sizeof(ib_packet));
-         iris_batch_emit(batch, ib_packet, sizeof(ib_packet));
-         iris_use_pinned_bo(batch, bo, false, IRIS_DOMAIN_VF_READ);
-      }
-
-   }
+   if (draw->index_size > 0)
+      iris_emit_index_buffer(ice, batch, draw, sc);
 
    iris_measure_snapshot(ice, batch, INTEL_SNAPSHOT_DRAW, draw, indirect, sc);
 
@@ -8513,7 +8827,7 @@ iris_upload_indirect_render_state(struct iris_context *ice,
 
    iris_emit_cmd(batch, GENX(EXECUTE_INDIRECT_DRAW), ind) {
       ind.ArgumentFormat             =
-         draw->index_size > 0 ? DRAWINDEXED : DRAW;
+         draw->index_size > 0 ? XI_DRAWINDEXED : XI_DRAW;
       ind.PredicateEnable            = use_predicate;
       ind.TBIMREnabled               = ice->state.use_tbimr;
       ind.MaxCount                   = indirect->draw_count;
@@ -8521,9 +8835,9 @@ iris_upload_indirect_render_state(struct iris_context *ice,
       if (indirect->buffer) {
          struct iris_bo *bo = iris_resource_bo(indirect->buffer);
          ind.ArgumentBufferStartAddress = ro_bo(bo, indirect->offset);
-         ind.MOCS = iris_mocs(bo, &screen->isl_dev, 0);
+         ind.MOCSIndex = MOCS_GET_INDEX(iris_mocs(bo, &screen->isl_dev, 0));
          } else {
-         ind.MOCS = iris_mocs(NULL, &screen->isl_dev, 0);
+         ind.MOCSIndex = MOCS_GET_INDEX(iris_mocs(NULL, &screen->isl_dev, 0));
       }
 
       if (indirect->indirect_draw_count) {
@@ -8542,10 +8856,193 @@ iris_upload_indirect_render_state(struct iris_context *ice,
 
    uint32_t count = (sc) ? sc->count : 0;
    count *= draw->instance_count ? draw->instance_count : 1;
-   trace_intel_end_draw(&batch->trace, count);
+   trace_intel_end_draw(&batch->trace, count, 0, 0);
 #else
-   unreachable("Unsupported path");
+   UNREACHABLE("Unsupported path");
 #endif /* GFX_VERx10 >= 125 */
+}
+
+static void
+iris_upload_indirect_shader_render_state(struct iris_context *ice,
+                                         const struct pipe_draw_info *draw,
+                                         const struct pipe_draw_indirect_info *indirect,
+                                         const struct pipe_draw_start_count_bias *sc)
+{
+   assert(indirect);
+
+   struct iris_batch *batch = &ice->batches[IRIS_BATCH_RENDER];
+   UNUSED struct iris_screen *screen = batch->screen;
+   UNUSED const struct intel_device_info *devinfo = screen->devinfo;
+
+   if (ice->state.dirty & IRIS_DIRTY_VERTEX_BUFFER_FLUSHES)
+      flush_vbos(ice, batch);
+
+   iris_batch_sync_region_start(batch);
+
+   /* Always pin the binder.  If we're emitting new binding table pointers,
+    * we need it.  If not, we're probably inheriting old tables via the
+    * context, and need it anyway.  Since true zero-bindings cases are
+    * practically non-existent, just pin it and avoid last_res tracking.
+    */
+   iris_use_pinned_bo(batch, ice->state.binder.bo, false,
+                      IRIS_DOMAIN_NONE);
+
+   if (!batch->contains_draw) {
+      if (GFX_VER == 12) {
+         /* Re-emit constants when starting a new batch buffer in order to
+          * work around push constant corruption on context switch.
+          *
+          * XXX - Provide hardware spec quotation when available.
+          */
+         ice->state.stage_dirty |= (IRIS_STAGE_DIRTY_CONSTANTS_VS  |
+                                    IRIS_STAGE_DIRTY_CONSTANTS_TCS |
+                                    IRIS_STAGE_DIRTY_CONSTANTS_TES |
+                                    IRIS_STAGE_DIRTY_CONSTANTS_GS  |
+                                    IRIS_STAGE_DIRTY_CONSTANTS_FS);
+      }
+      batch->contains_draw = true;
+   }
+
+   if (!batch->contains_draw_with_next_seqno) {
+      iris_restore_render_saved_bos(ice, batch, draw);
+      batch->contains_draw_with_next_seqno = true;
+   }
+
+   if (draw->index_size > 0)
+      iris_emit_index_buffer(ice, batch, draw, sc);
+
+   /* Make sure we have enough space to keep all the commands in the single BO
+    * (because of the jumps)
+    */
+   iris_require_command_space(batch, 2000);
+
+#ifndef NDEBUG
+   struct iris_bo *command_bo = batch->bo;
+#endif
+
+   /* Jump point to generate more draw if we run out of space in the ring
+    * buffer.
+    */
+   uint64_t gen_addr = iris_batch_current_address_u64(batch);
+
+   iris_handle_always_flush_cache(batch);
+
+#if GFX_VER == 9
+   iris_emit_pipe_control_flush(batch, "before generation",
+                                PIPE_CONTROL_VF_CACHE_INVALIDATE);
+#endif
+
+   struct iris_address params_addr;
+   struct iris_gen_indirect_params *params =
+      genX(emit_indirect_generate)(batch, draw, indirect, sc,
+                                   &params_addr);
+
+   iris_emit_pipe_control_flush(batch, "after generation flush",
+                                ((ice->state.vs_uses_draw_params ||
+                                  ice->state.vs_uses_derived_draw_params) ?
+                                 PIPE_CONTROL_VF_CACHE_INVALIDATE : 0) |
+                                PIPE_CONTROL_STALL_AT_SCOREBOARD |
+                                PIPE_CONTROL_DATA_CACHE_FLUSH |
+                                PIPE_CONTROL_CS_STALL);
+
+   trace_intel_begin_draw(&batch->trace);
+
+   /* Always pin the binder.  If we're emitting new binding table pointers,
+    * we need it.  If not, we're probably inheriting old tables via the
+    * context, and need it anyway.  Since true zero-bindings cases are
+    * practically non-existent, just pin it and avoid last_res tracking.
+    */
+   iris_use_pinned_bo(batch, ice->state.binder.bo, false,
+                      IRIS_DOMAIN_NONE);
+
+   /* Wa_1306463417 - Send HS state for every primitive on gfx11.
+    * Wa_16011107343 (same for gfx12)
+    * We implement this by setting TCS dirty on each draw.
+    */
+   if ((INTEL_NEEDS_WA_1306463417 || INTEL_NEEDS_WA_16011107343) &&
+       ice->shaders.prog[MESA_SHADER_TESS_CTRL]) {
+      ice->state.stage_dirty |= IRIS_STAGE_DIRTY_TCS;
+   }
+
+   iris_upload_dirty_render_state(ice, batch, draw, true);
+
+   iris_measure_snapshot(ice, batch, INTEL_SNAPSHOT_DRAW, draw, indirect, sc);
+
+   genX(maybe_emit_breakpoint)(batch, true);
+
+#if GFX_VER >= 12
+   iris_emit_cmd(batch, GENX(MI_ARB_CHECK), arb) {
+      arb.PreParserDisableMask = true;
+      arb.PreParserDisable = true;
+   }
+#endif
+
+   iris_emit_cmd(batch, GENX(MI_BATCH_BUFFER_START), bbs) {
+      bbs.AddressSpaceIndicator = ASI_PPGTT;
+      bbs.BatchBufferStartAddress = (struct iris_address) {
+         .bo = ice->draw.generation.ring_bo,
+      };
+   }
+
+   /* Run the ring buffer one more time with the next set of commands */
+   uint64_t inc_addr = iris_batch_current_address_u64(batch);
+   {
+      iris_emit_pipe_control_flush(batch,
+                                   "post generated draws wait",
+                                   PIPE_CONTROL_STALL_AT_SCOREBOARD |
+                                   PIPE_CONTROL_CS_STALL);
+
+      struct mi_builder b;
+      mi_builder_init(&b, batch->screen->devinfo, batch);
+
+      struct iris_address draw_base_addr = iris_address_add(
+         params_addr,
+         offsetof(struct iris_gen_indirect_params, draw_base));
+
+      const uint32_t mocs =
+         iris_mocs(draw_base_addr.bo, &screen->isl_dev, 0);
+      mi_builder_set_mocs(&b, mocs);
+
+      mi_store(&b, mi_mem32(draw_base_addr),
+                   mi_iadd(&b, mi_mem32(draw_base_addr),
+                               mi_imm(params->ring_count)));
+
+      iris_emit_pipe_control_flush(batch,
+                                   "post generation base increment",
+                                   PIPE_CONTROL_CS_STALL |
+                                   PIPE_CONTROL_CONST_CACHE_INVALIDATE);
+
+      iris_emit_cmd(batch, GENX(MI_BATCH_BUFFER_START), bbs) {
+         bbs.AddressSpaceIndicator = ASI_PPGTT;
+         bbs.BatchBufferStartAddress = (struct iris_address) {
+            .offset = gen_addr,
+         };
+      }
+   }
+
+   /* Exit of the ring buffer */
+   uint64_t end_addr = iris_batch_current_address_u64(batch);
+
+#ifndef NDEBUG
+   assert(command_bo == batch->bo);
+#endif
+
+   genX(emit_3dprimitive_was)(batch, indirect, ice->state.prim_mode, sc->count);
+   genX(maybe_emit_breakpoint)(batch, false);
+
+   iris_emit_pipe_control_flush(batch,
+                                "post generated draws wait",
+                                PIPE_CONTROL_STALL_AT_SCOREBOARD |
+                                PIPE_CONTROL_CS_STALL);
+
+   params->gen_addr = inc_addr;
+   params->end_addr = end_addr;
+
+   iris_batch_sync_region_end(batch);
+
+   uint32_t count = (sc) ? sc->count : 0;
+   count *= draw->instance_count ? draw->instance_count : 1;
+   trace_intel_end_draw(&batch->trace, count, 0, 0);
 }
 
 static void
@@ -8553,10 +9050,6 @@ iris_load_indirect_location(struct iris_context *ice,
                             struct iris_batch *batch,
                             const struct pipe_grid_info *grid)
 {
-#define GPGPU_DISPATCHDIMX 0x2500
-#define GPGPU_DISPATCHDIMY 0x2504
-#define GPGPU_DISPATCHDIMZ 0x2508
-
    assert(grid->indirect);
 
    struct iris_state_ref *grid_size = &ice->state.grid_size;
@@ -8566,9 +9059,9 @@ iris_load_indirect_location(struct iris_context *ice,
    struct mi_value size_x = mi_mem32(ro_bo(bo, grid_size->offset + 0));
    struct mi_value size_y = mi_mem32(ro_bo(bo, grid_size->offset + 4));
    struct mi_value size_z = mi_mem32(ro_bo(bo, grid_size->offset + 8));
-   mi_store(&b, mi_reg32(GPGPU_DISPATCHDIMX), size_x);
-   mi_store(&b, mi_reg32(GPGPU_DISPATCHDIMY), size_y);
-   mi_store(&b, mi_reg32(GPGPU_DISPATCHDIMZ), size_z);
+   mi_store(&b, mi_reg32(GENX(GPGPU_DISPATCHDIMX_num)), size_x);
+   mi_store(&b, mi_reg32(GENX(GPGPU_DISPATCHDIMY_num)), size_y);
+   mi_store(&b, mi_reg32(GENX(GPGPU_DISPATCHDIMZ_num)), size_z);
 }
 
 static bool iris_emit_indirect_dispatch_supported(const struct intel_device_info *devinfo)
@@ -8578,44 +9071,6 @@ static bool iris_emit_indirect_dispatch_supported(const struct intel_device_info
 }
 
 #if GFX_VERx10 >= 125
-
-static void iris_emit_execute_indirect_dispatch(struct iris_context *ice,
-                                                struct iris_batch *batch,
-                                                const struct pipe_grid_info *grid,
-                                                const struct GENX(INTERFACE_DESCRIPTOR_DATA) idd)
-{
-   const struct iris_screen *screen = batch->screen;
-   const struct intel_device_info *devinfo = screen->devinfo;
-   struct iris_compiled_shader *shader =
-      ice->shaders.prog[MESA_SHADER_COMPUTE];
-   struct brw_stage_prog_data *prog_data = shader->prog_data;
-   struct brw_cs_prog_data *cs_prog_data = (void *) prog_data;
-   const struct brw_cs_dispatch_info dispatch =
-      brw_cs_get_dispatch_info(devinfo, cs_prog_data, grid->block);
-   struct iris_bo *indirect = iris_resource_bo(grid->indirect);
-   const int dispatch_size = dispatch.simd_size / 16;
-
-   struct GENX(COMPUTE_WALKER_BODY) body = {};
-   body.SIMDSize            = dispatch_size;
-   body.MessageSIMD         = dispatch_size;
-   body.LocalXMaximum       = grid->block[0] - 1;
-   body.LocalYMaximum       = grid->block[1] - 1;
-   body.LocalZMaximum       = grid->block[2] - 1;
-   body.ExecutionMask       = dispatch.right_mask;
-   body.PostSync.MOCS       = iris_mocs(NULL, &screen->isl_dev, 0);
-   body.InterfaceDescriptor = idd;
-
-   struct iris_address indirect_bo = ro_bo(indirect, grid->indirect_offset);
-   iris_emit_cmd(batch, GENX(EXECUTE_INDIRECT_DISPATCH), ind) {
-      ind.PredicateEnable            =
-         ice->state.predicate == IRIS_PREDICATE_STATE_USE_BIT;
-      ind.MaxCount                   = 1;
-      ind.COMPUTE_WALKER_BODY        = body;
-      ind.ArgumentBufferStartAddress = indirect_bo;
-      ind.MOCS                       =
-         iris_mocs(indirect_bo.bo, &screen->isl_dev, 0);
-   }
-}
 
 static void
 iris_upload_compute_walker(struct iris_context *ice,
@@ -8629,10 +9084,10 @@ iris_upload_compute_walker(struct iris_context *ice,
    struct iris_shader_state *shs = &ice->state.shaders[MESA_SHADER_COMPUTE];
    struct iris_compiled_shader *shader =
       ice->shaders.prog[MESA_SHADER_COMPUTE];
-   struct brw_stage_prog_data *prog_data = shader->prog_data;
-   struct brw_cs_prog_data *cs_prog_data = (void *) prog_data;
-   const struct brw_cs_dispatch_info dispatch =
-      brw_cs_get_dispatch_info(devinfo, cs_prog_data, grid->block);
+   const struct iris_cs_data *cs_data = iris_cs_data(shader);
+   const struct intel_cs_dispatch_info dispatch =
+      iris_get_cs_dispatch_info(devinfo, shader, grid->block);
+   uint32_t total_shared = shader->total_shared + grid->variable_shared_mem;
 
    trace_intel_begin_compute(&batch->trace);
 
@@ -8640,58 +9095,148 @@ iris_upload_compute_walker(struct iris_context *ice,
       iris_emit_cmd(batch, GENX(CFE_STATE), cfe) {
          cfe.MaximumNumberofThreads =
             devinfo->max_cs_threads * devinfo->subslice_total;
-         uint32_t scratch_addr = pin_scratch_space(ice, batch, prog_data,
+         uint32_t scratch_addr = pin_scratch_space(ice, batch, shader,
                                                    MESA_SHADER_COMPUTE);
-         cfe.ScratchSpaceBuffer = scratch_addr >> 4;
+         cfe.ScratchSpaceBuffer = scratch_addr >> SCRATCH_SPACE_BUFFER_SHIFT;
       }
    }
 
+/* Not need with VRT enabled */
+#if GFX_VERx10 < 300
+   uint8_t pixel_async_compute_thread_limit, z_pass_async_compute_thread_limit,
+           np_z_async_throttle_settings;
+   bool slm_or_barrier_enabled = total_shared != 0 || cs_data->uses_barrier;
+
+   intel_compute_engine_async_threads_limit(devinfo, dispatch.threads,
+                                            slm_or_barrier_enabled,
+                                            cs_data->uses_fence,
+                                            &pixel_async_compute_thread_limit,
+                                            &z_pass_async_compute_thread_limit,
+                                            &np_z_async_throttle_settings);
+
+   if (ice->state.pixel_async_compute_thread_limit != pixel_async_compute_thread_limit ||
+       ice->state.z_pass_async_compute_thread_limit != z_pass_async_compute_thread_limit ||
+       ice->state.np_z_async_throttle_settings != np_z_async_throttle_settings) {
+
+      batch->ice->state.pixel_async_compute_thread_limit = pixel_async_compute_thread_limit;
+      batch->ice->state.z_pass_async_compute_thread_limit = z_pass_async_compute_thread_limit;
+      batch->ice->state.np_z_async_throttle_settings = np_z_async_throttle_settings;
+
+      iris_emit_cmd(batch, GENX(STATE_COMPUTE_MODE), cm) {
+#if GFX_VER >= 20
+         cm.AsyncComputeThreadLimit = pixel_async_compute_thread_limit;
+         cm.ZPassAsyncComputeThreadLimit = z_pass_async_compute_thread_limit;
+         cm.ZAsyncThrottlesettings = np_z_async_throttle_settings;
+         cm.AsyncComputeThreadLimitMask = 0x7;
+         cm.ZPassAsyncComputeThreadLimitMask = 0x7;
+         cm.ZAsyncThrottlesettingsMask = 0x3;
+#else
+         cm.PixelAsyncComputeThreadLimit = pixel_async_compute_thread_limit;
+         cm.ZPassAsyncComputeThreadLimit = z_pass_async_compute_thread_limit;
+         cm.PixelAsyncComputeThreadLimitMask = 0x7;
+         cm.ZPassAsyncComputeThreadLimitMask = 0x7;
+         if (intel_device_info_is_mtl_or_arl(devinfo)) {
+            cm.ZAsyncThrottlesettings = np_z_async_throttle_settings;
+            cm.ZAsyncThrottlesettingsMask = 0x3;
+         }
+#endif
+      }
+   }
+#endif /* GFX_VERx10 < 300 */
+
    struct GENX(INTERFACE_DESCRIPTOR_DATA) idd = {};
-   idd.KernelStartPointer = KSP(shader);
+   idd.KernelStartPointer =
+      KSP(shader) + iris_cs_data_prog_offset(cs_data, dispatch.simd_size);
    idd.NumberofThreadsinGPGPUThreadGroup = dispatch.threads;
+   idd.ThreadGroupDispatchSize =
+      intel_compute_threads_group_dispatch_size(dispatch.threads);
    idd.SharedLocalMemorySize =
-      encode_slm_size(GFX_VER, prog_data->total_shared);
+      intel_compute_slm_encode_size(GFX_VER, total_shared);
+   idd.PreferredSLMAllocationSize =
+      intel_compute_preferred_slm_calc_encode_size(devinfo,
+                                                   total_shared,
+                                                   dispatch.group_size,
+                                                   dispatch.simd_size);
    idd.SamplerStatePointer = shs->sampler_table.offset;
-   idd.SamplerCount = encode_sampler_count(shader),
+   idd.SamplerCount = encode_sampler_count(screen, shader),
    idd.BindingTablePointer = binder->bt_offset[MESA_SHADER_COMPUTE];
-   /* Typically set to 0 to avoid prefetching on every thread dispatch. */
-   idd.BindingTableEntryCount = devinfo->verx10 == 125 ?
-      0 : MIN2(shader->bt.size_bytes / 4, 31);
-   idd.PreferredSLMAllocationSize = preferred_slm_allocation_size(devinfo);
-   idd.NumberOfBarriers = cs_prog_data->uses_barrier;
+   idd.BindingTableEntryCount = MIN2(encode_surface_count(screen, shader), 31);
+   idd.NumberOfBarriers = cs_data->uses_barrier;
+#if GFX_VER >= 30
+   idd.RegistersPerThread = ptl_register_blocks(shader->brw_prog_data->grf_used);
+#endif
+
+struct GENX(COMPUTE_WALKER_BODY) body = {
+   .SIMDSize                       = dispatch.simd_size / 16,
+   .MessageSIMD                    = dispatch.simd_size / 16,
+   .LocalXMaximum                  = grid->block[0] - 1,
+   .LocalYMaximum                  = grid->block[1] - 1,
+   .LocalZMaximum                  = grid->block[2] - 1,
+   .ThreadGroupIDXDimension        = grid->grid[0],
+   .ThreadGroupIDYDimension        = grid->grid[1],
+   .ThreadGroupIDZDimension        = grid->grid[2],
+   .ExecutionMask                  = dispatch.right_mask,
+   .PostSync.MOCS                  = iris_mocs(NULL, &screen->isl_dev, 0),
+   .InterfaceDescriptor            = idd,
+
+#if GFX_VERx10 >= 125
+   .GenerateLocalID = cs_data->generate_local_id != 0,
+   .EmitLocal       = cs_data->generate_local_id,
+   .WalkOrder       = cs_data->walk_order,
+   .TileLayout      = cs_data->walk_order == INTEL_WALK_ORDER_YXZ ?
+                                             TileY32bpe : Linear,
+#endif
+#if GFX_VER >= 30
+   /* HSD 14016252163 */
+   .DispatchWalkOrder = cs_data->uses_sampler ? MortonWalk : LinearWalk,
+   .ThreadGroupBatchSize = cs_data->uses_sampler ? TG_BATCH_4 : TG_BATCH_1,
+#endif
+   };
 
    iris_measure_snapshot(ice, batch, INTEL_SNAPSHOT_COMPUTE, NULL, NULL, NULL);
 
    if (iris_emit_indirect_dispatch_supported(devinfo) && grid->indirect) {
-      iris_emit_execute_indirect_dispatch(ice, batch, grid, idd);
+      struct iris_bo *indirect = iris_resource_bo(grid->indirect);
+      struct iris_address indirect_bo = ro_bo(indirect, grid->indirect_offset);
+
+      body.ThreadGroupIDXDimension = 0;
+      body.ThreadGroupIDYDimension = 0;
+      body.ThreadGroupIDZDimension = 0;
+
+      iris_emit_cmd(batch, GENX(EXECUTE_INDIRECT_DISPATCH), ind) {
+         ind.PredicateEnable            =
+            ice->state.predicate == IRIS_PREDICATE_STATE_USE_BIT;
+         ind.MaxCount                   = 1;
+         ind.body                       = body;
+         ind.ArgumentBufferStartAddress = indirect_bo;
+         ind.MOCSIndex                  =
+            MOCS_GET_INDEX(iris_mocs(indirect_bo.bo, &screen->isl_dev, 0));
+      }
    } else {
       if (grid->indirect)
          iris_load_indirect_location(ice, batch, grid);
 
-      iris_measure_snapshot(ice, batch, INTEL_SNAPSHOT_COMPUTE, NULL, NULL, NULL);
-
       ice->utrace.last_compute_walker =
          iris_emit_dwords(batch, GENX(COMPUTE_WALKER_length));
+
       _iris_pack_command(batch, GENX(COMPUTE_WALKER),
                          ice->utrace.last_compute_walker, cw) {
          cw.IndirectParameterEnable        = grid->indirect;
-         cw.SIMDSize                       = dispatch.simd_size / 16;
-         cw.MessageSIMD                    = dispatch.simd_size / 16;
-         cw.LocalXMaximum                  = grid->block[0] - 1;
-         cw.LocalYMaximum                  = grid->block[1] - 1;
-         cw.LocalZMaximum                  = grid->block[2] - 1;
-         cw.ThreadGroupIDXDimension        = grid->grid[0];
-         cw.ThreadGroupIDYDimension        = grid->grid[1];
-         cw.ThreadGroupIDZDimension        = grid->grid[2];
-         cw.ExecutionMask                  = dispatch.right_mask;
-         cw.PostSync.MOCS                  = iris_mocs(NULL, &screen->isl_dev, 0);
-         cw.InterfaceDescriptor            = idd;
-
-         assert(brw_cs_push_const_total_size(cs_prog_data, dispatch.threads) == 0);
+         cw.body                           = body;
+         assert(iris_cs_push_const_total_size(shader, dispatch.threads) == 0);
       }
    }
 
-   trace_intel_end_compute(&batch->trace, grid->grid[0], grid->grid[1], grid->grid[2]);
+   /*
+    * TDOD: Add INTEL_NEEDS_WA_14025112257 check once HSD is propogated for all
+    * other impacted platforms.
+    */
+   if (screen->devinfo->ver >= 20 && batch->name == IRIS_BATCH_COMPUTE) {
+      iris_emit_pipe_control_flush(batch, "WA_14025112257",
+                                   PIPE_CONTROL_STATE_CACHE_INVALIDATE);
+   }
+
+   trace_intel_end_compute(&batch->trace, grid->grid[0], grid->grid[1], grid->grid[2], 0);
 }
 
 #else /* #if GFX_VERx10 >= 125 */
@@ -8710,15 +9255,14 @@ iris_upload_gpgpu_walker(struct iris_context *ice,
       ice->shaders.uncompiled[MESA_SHADER_COMPUTE];
    struct iris_compiled_shader *shader =
       ice->shaders.prog[MESA_SHADER_COMPUTE];
-   struct brw_stage_prog_data *prog_data = shader->prog_data;
-   struct brw_cs_prog_data *cs_prog_data = (void *) prog_data;
-   const struct brw_cs_dispatch_info dispatch =
-      brw_cs_get_dispatch_info(devinfo, cs_prog_data, grid->block);
+   struct iris_cs_data *cs_data = iris_cs_data(shader);
+   const struct intel_cs_dispatch_info dispatch =
+      iris_get_cs_dispatch_info(screen->devinfo, shader, grid->block);
 
    trace_intel_begin_compute(&batch->trace);
 
    if ((stage_dirty & IRIS_STAGE_DIRTY_CS) ||
-       cs_prog_data->local_size[0] == 0 /* Variable local group size */) {
+       cs_data->local_size[0] == 0 /* Variable local group size */) {
       /* The MEDIA_VFE_STATE documentation for Gfx8+ says:
        *
        *   "A stalling PIPE_CONTROL is required before MEDIA_VFE_STATE unless
@@ -8732,11 +9276,11 @@ iris_upload_gpgpu_walker(struct iris_context *ice,
                                    PIPE_CONTROL_CS_STALL);
 
       iris_emit_cmd(batch, GENX(MEDIA_VFE_STATE), vfe) {
-         if (prog_data->total_scratch) {
+         if (shader->total_scratch) {
             uint32_t scratch_addr =
-               pin_scratch_space(ice, batch, prog_data, MESA_SHADER_COMPUTE);
+               pin_scratch_space(ice, batch, shader, MESA_SHADER_COMPUTE);
 
-            vfe.PerThreadScratchSpace = ffs(prog_data->total_scratch) - 11;
+            vfe.PerThreadScratchSpace = ffs(shader->total_scratch) - 11;
             vfe.ScratchSpaceBasePointer =
                rw_bo(NULL, scratch_addr, IRIS_DOMAIN_NONE);
          }
@@ -8754,43 +9298,48 @@ iris_upload_gpgpu_walker(struct iris_context *ice,
          vfe.URBEntryAllocationSize = 2;
 
          vfe.CURBEAllocationSize =
-            ALIGN(cs_prog_data->push.per_thread.regs * dispatch.threads +
-                  cs_prog_data->push.cross_thread.regs, 2);
+            align(cs_data->push.per_thread.regs * dispatch.threads +
+                  cs_data->push.cross_thread.regs, 2);
       }
    }
 
    /* TODO: Combine subgroup-id with cbuf0 so we can push regular uniforms */
    if ((stage_dirty & IRIS_STAGE_DIRTY_CS) ||
-       cs_prog_data->local_size[0] == 0 /* Variable local group size */) {
-      uint32_t curbe_data_offset = 0;
-      assert(cs_prog_data->push.cross_thread.dwords == 0 &&
-             cs_prog_data->push.per_thread.dwords == 1 &&
-             cs_prog_data->base.param[0] == BRW_PARAM_BUILTIN_SUBGROUP_ID);
-      const unsigned push_const_size =
-         brw_cs_push_const_total_size(cs_prog_data, dispatch.threads);
-      uint32_t *curbe_data_map =
-         stream_state(batch, ice->state.dynamic_uploader,
-                      &ice->state.last_res.cs_thread_ids,
-                      ALIGN(push_const_size, 64), 64,
-                      &curbe_data_offset);
-      assert(curbe_data_map);
-      memset(curbe_data_map, 0x5a, ALIGN(push_const_size, 64));
-      iris_fill_cs_push_const_buffer(cs_prog_data, dispatch.threads,
-                                     curbe_data_map);
+       (GFX_VER == 12 && !batch->contains_draw) ||
+       cs_data->local_size[0] == 0 /* Variable local group size */) {
+      uint32_t curbe_data_offset, push_const_size;
+      uint32_t *curbe_data_map;
+      if (cs_data->push.cross_thread.dwords == 0 &&
+          cs_data->push.per_thread.dwords == 0) {
+         push_const_size = 64;
+         curbe_data_map =
+            stream_state(batch, ice->state.dynamic_uploader,
+                         &ice->state.last_res.cs_thread_ids,
+                         align(push_const_size, 64), 64,
+                         &curbe_data_offset);
+         assert(curbe_data_map);
+         memset(curbe_data_map, 0x5a, align(push_const_size, 64));
+      } else {
+         assert(cs_data->push.cross_thread.dwords == 0 &&
+                cs_data->push.per_thread.dwords == 1 &&
+                cs_data->first_param_is_builtin_subgroup_id);
+         push_const_size =
+            iris_cs_push_const_total_size(shader, dispatch.threads);
+         curbe_data_map =
+            stream_state(batch, ice->state.dynamic_uploader,
+                         &ice->state.last_res.cs_thread_ids,
+                         align(push_const_size, 64), 64,
+                         &curbe_data_offset);
+         assert(curbe_data_map);
+         memset(curbe_data_map, 0x5a, align(push_const_size, 64));
+         iris_fill_cs_push_const_buffer(screen, shader, dispatch.threads,
+                                        curbe_data_map);
+      }
 
       iris_emit_cmd(batch, GENX(MEDIA_CURBE_LOAD), curbe) {
-         curbe.CURBETotalDataLength = ALIGN(push_const_size, 64);
+         curbe.CURBETotalDataLength = align(push_const_size, 64);
          curbe.CURBEDataStartAddress = curbe_data_offset;
       }
-   }
-
-   for (unsigned i = 0; i < IRIS_MAX_GLOBAL_BINDINGS; i++) {
-      struct pipe_resource *res = ice->state.global_bindings[i];
-      if (!res)
-         break;
-
-      iris_use_pinned_bo(batch, iris_resource_bo(res),
-                         true, IRIS_DOMAIN_NONE);
    }
 
    if (stage_dirty & (IRIS_STAGE_DIRTY_SAMPLER_STATES_CS |
@@ -8801,10 +9350,9 @@ iris_upload_gpgpu_walker(struct iris_context *ice,
 
       iris_pack_state(GENX(INTERFACE_DESCRIPTOR_DATA), desc, idd) {
          idd.SharedLocalMemorySize =
-            encode_slm_size(GFX_VER, ish->kernel_shared_size + grid->variable_shared_mem);
+            intel_compute_slm_encode_size(GFX_VER, ish->kernel_shared_size + grid->variable_shared_mem);
          idd.KernelStartPointer =
-            KSP(shader) + brw_cs_prog_data_prog_offset(cs_prog_data,
-                                                       dispatch.simd_size);
+            KSP(shader) + iris_cs_data_prog_offset(cs_data, dispatch.simd_size);
          idd.SamplerStatePointer = shs->sampler_table.offset;
          idd.BindingTablePointer =
             binder->bt_offset[MESA_SHADER_COMPUTE] >> IRIS_BT_OFFSET_SHIFT;
@@ -8843,10 +9391,32 @@ iris_upload_gpgpu_walker(struct iris_context *ice,
 
    iris_emit_cmd(batch, GENX(MEDIA_STATE_FLUSH), msf);
 
-   trace_intel_end_compute(&batch->trace, grid->grid[0], grid->grid[1], grid->grid[2]);
+   trace_intel_end_compute(&batch->trace, grid->grid[0], grid->grid[1], grid->grid[2], 0);
 }
 
 #endif /* #if GFX_VERx10 >= 125 */
+
+static void
+iris_use_global_bindings(struct iris_context *ice,
+                         struct iris_batch *batch,
+                         const struct pipe_grid_info *grid)
+{
+   for (unsigned i = 0; i < IRIS_MAX_GLOBAL_BINDINGS; i++) {
+      struct pipe_resource *res = ice->state.global_bindings[i];
+      if (!res)
+         break;
+
+      iris_use_pinned_bo(batch, iris_resource_bo(res),
+                        true, IRIS_DOMAIN_NONE);
+   }
+
+   for (unsigned i = 0; i < grid->num_globals; i++) {
+      struct iris_resource *res = (void *) grid->globals[i];
+      iris_use_pinned_bo(batch, res->bo, true, IRIS_DOMAIN_NONE);
+      util_range_add(&res->base.b, &res->valid_buffer_range,
+                     0, res->base.b.width0);
+   }
+}
 
 static void
 iris_upload_compute_state(struct iris_context *ice,
@@ -8870,9 +9440,8 @@ iris_upload_compute_state(struct iris_context *ice,
     */
    iris_use_pinned_bo(batch, ice->state.binder.bo, false, IRIS_DOMAIN_NONE);
 
-   if (((stage_dirty & IRIS_STAGE_DIRTY_CONSTANTS_CS) &&
-        shs->sysvals_need_upload) ||
-       shader->kernel_input_size > 0)
+   if ((stage_dirty & IRIS_STAGE_DIRTY_CONSTANTS_CS) &&
+        shs->sysvals_need_upload)
       upload_sysvals(ice, MESA_SHADER_COMPUTE, grid);
 
    if (stage_dirty & IRIS_STAGE_DIRTY_BINDINGS_CS)
@@ -8889,6 +9458,8 @@ iris_upload_compute_state(struct iris_context *ice,
    if (ice->state.need_border_colors)
       iris_use_pinned_bo(batch, border_color_pool->bo, false,
                          IRIS_DOMAIN_NONE);
+
+   iris_use_global_bindings(ice, batch, grid);
 
 #if GFX_VER >= 12
    genX(invalidate_aux_map_state)(batch);
@@ -8920,6 +9491,8 @@ iris_destroy_state(struct iris_context *ice)
 
    pipe_resource_reference(&ice->draw.draw_params.res, NULL);
    pipe_resource_reference(&ice->draw.derived_draw_params.res, NULL);
+   pipe_resource_reference(&ice->draw.generation.params.res, NULL);
+   pipe_resource_reference(&ice->draw.generation.vertices.res, NULL);
 
    /* Loop over all VBOs, including ones for draw parameters */
    for (unsigned i = 0; i < ARRAY_SIZE(genx->vertex_buffers); i++) {
@@ -8932,7 +9505,12 @@ iris_destroy_state(struct iris_context *ice)
       pipe_so_target_reference(&ice->state.so_target[i], NULL);
    }
 
-   util_unreference_framebuffer_state(&ice->state.framebuffer);
+   for (unsigned i = 0; i < ice->state.framebuffer.base.nr_cbufs; i++) {
+      if (ice->state.framebuffer.base.cbufs[i].texture) {
+         iris_surface_destroy(&ice->state.framebuffer.i_cbufs[i]);
+      }
+   }
+   util_unreference_framebuffer_state(&ice->state.framebuffer.base);
 
    for (int stage = 0; stage < MESA_SHADER_STAGES; stage++) {
       struct iris_shader_state *shs = &ice->state.shaders[stage];
@@ -8991,7 +9569,6 @@ iris_rebind_buffer(struct iris_context *ice,
                                  PIPE_BIND_BLENDABLE |
                                  PIPE_BIND_DISPLAY_TARGET |
                                  PIPE_BIND_CURSOR |
-                                 PIPE_BIND_COMPUTE_RESOURCE |
                                  PIPE_BIND_GLOBAL)));
 
    if (res->bind_history & PIPE_BIND_VERTEX_BUFFER) {
@@ -9045,7 +9622,6 @@ iris_rebind_buffer(struct iris_context *ice,
 
    for (int s = MESA_SHADER_VERTEX; s < MESA_SHADER_STAGES; s++) {
       struct iris_shader_state *shs = &ice->state.shaders[s];
-      enum pipe_shader_type p_stage = stage_to_pipe(s);
 
       if (!(res->bind_stages & (1 << s)))
          continue;
@@ -9080,7 +9656,7 @@ iris_rebind_buffer(struct iris_context *ice,
                   .buffer_offset = ssbo->buffer_offset,
                   .buffer_size = ssbo->buffer_size,
                };
-               iris_set_shader_buffers(ctx, p_stage, i, 1, &buf,
+               iris_set_shader_buffers(ctx, s, i, 1, &buf,
                                        (shs->writable_ssbos >> i) & 1);
             }
          }
@@ -9188,7 +9764,7 @@ batch_mark_sync_for_pipe_control(struct iris_batch *batch, uint32_t flags)
    /* Technically, to invalidate IRIS_DOMAIN_PULL_CONSTANT_READ, we need
     * both "Constant Cache Invalidate" and either "Texture Cache Invalidate"
     * or "Data Cache Flush" set, depending on the setting of
-    * compiler->indirect_ubos_use_sampler.
+    * intel_indirect_ubos_use_sampler().
     *
     * However, "Data Cache Flush" and "Constant Cache Invalidate" will never
     * appear in the same PIPE_CONTROL command, because one is bottom-of-pipe
@@ -9284,7 +9860,7 @@ iris_emit_raw_pipe_control(struct iris_batch *batch,
       assert(!(flags & PIPE_CONTROL_WRITE_DEPTH_COUNT));
 
       /* Wa_16018063123 - emit fast color dummy blit before MI_FLUSH_DW. */
-      if (intel_needs_workaround(batch->screen->devinfo, 16018063123))
+      if (INTEL_WA_16018063123_GFX_VER)
          batch_emit_fast_color_dummy_blit(batch);
 
       /* The blitter doesn't actually use PIPE_CONTROL; rather it uses the
@@ -9304,6 +9880,16 @@ iris_emit_raw_pipe_control(struct iris_batch *batch,
       iris_batch_sync_region_end(batch);
       return;
    }
+#endif
+
+#if GFX_VER >= 12
+   /* BSpec 47112 (xe), 56551 (xe2): Instruction_PIPE_CONTROL (ComputeCS):
+    * SW must follow below programming restrictions when programming
+    * PIPE_CONTROL command:
+    *   "Command Streamer Stall Enable" must be always set.
+    */
+   if (batch->name == IRIS_BATCH_COMPUTE)
+      flags |= PIPE_CONTROL_CS_STALL;
 #endif
 
    /* The "L3 Read Only Cache Invalidation Bit" docs say it "controls the
@@ -9633,16 +10219,43 @@ iris_emit_raw_pipe_control(struct iris_batch *batch,
       flags |= PIPE_CONTROL_DEPTH_STALL;
    }
 
-   /* Wa_14014966230: For COMPUTE Workload - Any PIPE_CONTROL command with
-    * POST_SYNC Operation Enabled MUST be preceded by a PIPE_CONTROL
-    * with CS_STALL Bit set (with No POST_SYNC ENABLED)
+#if INTEL_WA_1607156449_GFX_VER || INTEL_NEEDS_WA_18040903259
+   /* Wa_1607156449: For COMPUTE Workload - Any PIPE_CONTROL command with
+    * POST_SYNC Operation Enabled MUST be preceded by a PIPE_CONTROL with
+    * CS_STALL Bit set (with No POST_SYNC ENABLED)
+    *
+    * Wa_18040903259 says that timestamp are incorrect (not doing the CS Stall
+    * prior to writing the timestamp) with a command like this:
+    *
+    *   PIPE_CONTROL(CS Stall, Post Sync = Timestamp)
+    *
+    * should be turned into :
+    *
+    *   PIPE_CONTROL(CS Stall)
+    *   PIPE_CONTROL(CS Stall, Post Sync = Timestamp)
+    *
+    * Also : "This WA needs to be applied only when we have done a Compute
+    *         Walker and there is a request for a Timestamp."
+    *
+    * At the moment it's unclear whether all other parameters should go in the
+    * first or second PIPE_CONTROL. It seems logical that it should go to the
+    * first so that the timestamp accounts for all the associated flushes.
     */
-   if (intel_device_info_is_adln(devinfo) &&
+   if ((intel_needs_workaround(devinfo, 1607156449) ||
+        intel_needs_workaround(devinfo, 18040903259)) &&
        IS_COMPUTE_PIPELINE(batch) &&
-       flags_to_post_sync_op(flags) != NoWrite) {
-      iris_emit_raw_pipe_control(batch, "Wa_14014966230",
-                                 PIPE_CONTROL_CS_STALL, NULL, 0, 0);
+       (flags & (PIPE_CONTROL_WRITE_TIMESTAMP |
+                 PIPE_CONTROL_WRITE_IMMEDIATE))) {
+      iris_emit_raw_pipe_control(batch,
+                                 "workaround: Wa_1607156449/Wa_18040903259",
+                                 (flags & ~(PIPE_CONTROL_WRITE_TIMESTAMP |
+                                            PIPE_CONTROL_WRITE_IMMEDIATE)),
+                                 NULL, 0, 0);
+      flags &= (PIPE_CONTROL_CS_STALL |
+                PIPE_CONTROL_WRITE_IMMEDIATE |
+                PIPE_CONTROL_WRITE_TIMESTAMP);
    }
+#endif
 
    batch_mark_sync_for_pipe_control(batch, flags);
 
@@ -9664,7 +10277,7 @@ iris_emit_raw_pipe_control(struct iris_batch *batch,
 
    if (INTEL_DEBUG(DEBUG_PIPE_CONTROL)) {
       fprintf(stderr,
-              "  PC [%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%"PRIx64"]: %s\n",
+              "  PC [%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%"PRIx64"]: %s\n",
               (flags & PIPE_CONTROL_FLUSH_ENABLE) ? "PipeCon " : "",
               (flags & PIPE_CONTROL_CS_STALL) ? "CS " : "",
               (flags & PIPE_CONTROL_STALL_AT_SCOREBOARD) ? "Scoreboard " : "",
@@ -9675,6 +10288,7 @@ iris_emit_raw_pipe_control(struct iris_batch *batch,
               (flags & PIPE_CONTROL_DATA_CACHE_FLUSH) ? "DC " : "",
               (flags & PIPE_CONTROL_DEPTH_CACHE_FLUSH) ? "ZFlush " : "",
               (flags & PIPE_CONTROL_TILE_CACHE_FLUSH) ? "Tile " : "",
+              (flags & PIPE_CONTROL_L3_FABRIC_FLUSH) ? "L3Fabric " : "",
               (flags & PIPE_CONTROL_CCS_CACHE_FLUSH) ? "CCS " : "",
               (flags & PIPE_CONTROL_DEPTH_STALL) ? "ZStall " : "",
               (flags & PIPE_CONTROL_STATE_CACHE_INVALIDATE) ? "State " : "",
@@ -9709,6 +10323,7 @@ iris_emit_raw_pipe_control(struct iris_batch *batch,
 #endif
 #if GFX_VER == 12
       pc.TileCacheFlushEnable = flags & PIPE_CONTROL_TILE_CACHE_FLUSH;
+      pc.L3FabricFlush = flags & PIPE_CONTROL_L3_FABRIC_FLUSH;
 #endif
 #if GFX_VER > 11
       pc.HDCPipelineFlushEnable = flags & PIPE_CONTROL_FLUSH_HDC;
@@ -9724,7 +10339,12 @@ iris_emit_raw_pipe_control(struct iris_batch *batch,
 #endif
       pc.LRIPostSyncOperation = NoLRIOperation;
       pc.PipeControlFlushEnable = flags & PIPE_CONTROL_FLUSH_ENABLE;
+#if GFX_VER >= 20
+      pc.ForceDeviceCoherency = flags & (PIPE_CONTROL_TILE_CACHE_FLUSH |
+                                         PIPE_CONTROL_DATA_CACHE_FLUSH);
+#else
       pc.DCFlushEnable = flags & PIPE_CONTROL_DATA_CACHE_FLUSH;
+#endif
       pc.StoreDataIndex = 0;
       pc.CommandStreamerStallEnable = flags & PIPE_CONTROL_CS_STALL;
 #if GFX_VERx10 < 125
@@ -9764,7 +10384,7 @@ iris_emit_raw_pipe_control(struct iris_batch *batch,
    if (trace_pc) {
       trace_intel_end_stall(&batch->trace, flags,
                             iris_utrace_pipe_flush_bit_to_ds_stall_flag,
-                            reason);
+                            reason,0,0,0);
    }
 
    iris_batch_sync_region_end(batch);
@@ -9980,6 +10600,7 @@ genX(init_screen_state)(struct iris_screen *screen)
    screen->vtbl.init_copy_context = iris_init_copy_context;
    screen->vtbl.upload_render_state = iris_upload_render_state;
    screen->vtbl.upload_indirect_render_state = iris_upload_indirect_render_state;
+   screen->vtbl.upload_indirect_shader_render_state = iris_upload_indirect_shader_render_state;
    screen->vtbl.update_binder_address = iris_update_binder_address;
    screen->vtbl.upload_compute_state = iris_upload_compute_state;
    screen->vtbl.emit_raw_pipe_control = iris_emit_raw_pipe_control;
@@ -10021,7 +10642,6 @@ genX(init_state)(struct iris_context *ice)
    ctx->create_rasterizer_state = iris_create_rasterizer_state;
    ctx->create_sampler_state = iris_create_sampler_state;
    ctx->create_sampler_view = iris_create_sampler_view;
-   ctx->create_surface = iris_create_surface;
    ctx->create_vertex_elements_state = iris_create_vertex_elements;
    ctx->bind_blend_state = iris_bind_blend_state;
    ctx->bind_depth_stencil_alpha_state = iris_bind_zsa_state;
@@ -10039,7 +10659,6 @@ genX(init_state)(struct iris_context *ice)
    ctx->set_shader_buffers = iris_set_shader_buffers;
    ctx->set_shader_images = iris_set_shader_images;
    ctx->set_sampler_views = iris_set_sampler_views;
-   ctx->set_compute_resources = iris_set_compute_resources;
    ctx->set_global_binding = iris_set_global_binding;
    ctx->set_tess_state = iris_set_tess_state;
    ctx->set_patch_vertices = iris_set_patch_vertices;
@@ -10051,7 +10670,8 @@ genX(init_state)(struct iris_context *ice)
    ctx->set_vertex_buffers = iris_set_vertex_buffers;
    ctx->set_viewport_states = iris_set_viewport_states;
    ctx->sampler_view_destroy = iris_sampler_view_destroy;
-   ctx->surface_destroy = iris_surface_destroy;
+   ctx->sampler_view_release = u_default_sampler_view_release;
+   ctx->resource_release = u_default_resource_release;
    ctx->draw_vbo = iris_draw_vbo;
    ctx->launch_grid = iris_launch_grid;
    ctx->create_stream_output_target = iris_create_stream_output_target;
@@ -10085,7 +10705,7 @@ genX(init_state)(struct iris_context *ice)
 
    /* Default all scissor rectangles to be empty regions. */
    for (int i = 0; i < IRIS_MAX_VIEWPORTS; i++) {
-      ice->state.scissors[i] = (struct pipe_scissor_state) {
+      ice->state.scissors[i] = (struct iris_scissor_state) {
          .minx = 1, .maxx = 0, .miny = 1, .maxy = 0,
       };
    }

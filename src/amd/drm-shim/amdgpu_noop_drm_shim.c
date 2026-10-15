@@ -6,11 +6,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
-#include "amdgpu_devices.h"
+#include "common/amdgpu_devices.h"
 #include "common/amd_family.h"
+#include "drm-shim/amdgpu_noop_drm_shim.h"
 #include "drm-shim/drm_shim.h"
 #include "drm-uapi/amdgpu_drm.h"
 #include "util/log.h"
+#include "util/os_misc.h"
 
 static const struct amdgpu_device *amdgpu_dev;
 
@@ -51,6 +53,8 @@ amdgpu_ioctl_gem_mmap(int fd, unsigned long request, void *_arg)
    struct shim_bo *bo = drm_shim_bo_lookup(shim_fd, arg->in.handle);
 
    arg->out.addr_ptr = drm_shim_bo_get_mmap_offset(shim_fd, bo);
+
+   drm_shim_bo_put(bo);
 
    return 0;
 }
@@ -172,6 +176,9 @@ amdgpu_ioctl_info(int fd, unsigned long request, void *arg)
    case AMDGPU_INFO_VIDEO_CAPS:
       amdgpu_info_video_caps(info->video_cap.type, out.ptr);
       break;
+   case AMDGPU_INFO_HW_IP_COUNT:
+      *out.ui32 = 1;
+      break;
    default:
       return -EINVAL;
    }
@@ -198,10 +205,9 @@ static ioctl_fn_t amdgpu_ioctls[] = {
    [DRM_AMDGPU_SCHED] = amdgpu_ioctl_noop,
 };
 
-static void
-amdgpu_select_device()
+void
+drm_shim_amdgpu_select_device(const char *gpu_id)
 {
-   const char *gpu_id = getenv("AMDGPU_GPU_ID");
    if (gpu_id) {
       for (uint32_t i = 0; i < num_amdgpu_devices; i++) {
          const struct amdgpu_device *dev = &amdgpu_devices[i];
@@ -223,7 +229,9 @@ amdgpu_select_device()
 void
 drm_shim_driver_init(void)
 {
-   amdgpu_select_device();
+   const char *gpu_id = os_get_option("AMDGPU_GPU_ID");
+
+   drm_shim_amdgpu_select_device(gpu_id);
 
    shim_device.bus_type = DRM_BUS_PCI;
    shim_device.driver_name = "amdgpu";
@@ -231,7 +239,7 @@ drm_shim_driver_init(void)
    shim_device.driver_ioctl_count = ARRAY_SIZE(amdgpu_ioctls);
 
    shim_device.version_major = 3;
-   shim_device.version_minor = 49;
+   shim_device.version_minor = 54;
    shim_device.version_patchlevel = 0;
 
    /* make drmGetDevices2 and drmProcessPciDevice happy */

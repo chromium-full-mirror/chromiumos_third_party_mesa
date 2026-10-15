@@ -103,7 +103,7 @@ drm_shim_device_init(void)
     * with EINVAL.
     */
 
-   shim_page_size = sysconf(_SC_PAGE_SIZE);
+   shim_page_size = sysconf(_SC_PAGESIZE);
 
    util_vma_heap_init(&shim_device.mem_heap, shim_page_size,
                       SHIM_MEM_SIZE - shim_page_size);
@@ -224,6 +224,7 @@ drm_shim_ioctl_get_cap(int fd, unsigned long request, void *arg)
    case DRM_CAP_PRIME:
    case DRM_CAP_SYNCOBJ:
    case DRM_CAP_SYNCOBJ_TIMELINE:
+   case DRM_CAP_ADDFB2_MODIFIERS:
       gc->value = 1;
       return 0;
 
@@ -285,6 +286,10 @@ ioctl_fn_t core_ioctls[] = {
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)] = drm_shim_ioctl_stub,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)] = drm_shim_ioctl_stub,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_TRANSFER)] = drm_shim_ioctl_stub,
+   [_IOC_NR(DRM_IOCTL_SYNCOBJ_RESET)] = drm_shim_ioctl_stub,
+   [_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL)] = drm_shim_ioctl_stub,
+   [_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)] = drm_shim_ioctl_stub,
+   [_IOC_NR(DRM_IOCTL_SYNCOBJ_QUERY)] = drm_shim_ioctl_stub,
 };
 
 /**
@@ -336,6 +341,7 @@ drm_shim_bo_init(struct shim_bo *bo, size_t size)
       return -ENOMEM;
 
    bo->size = size;
+   drm_shim_bo_get(bo);
 
    return 0;
 }
@@ -367,13 +373,16 @@ drm_shim_bo_get(struct shim_bo *bo)
 void
 drm_shim_bo_put(struct shim_bo *bo)
 {
-   if (p_atomic_dec_return(&bo->refcount) == 0)
+   assert(p_atomic_read(&bo->refcount) > 0);
+
+   if (p_atomic_dec_return(&bo->refcount) > 0)
       return;
 
    if (shim_device.driver_bo_free)
       shim_device.driver_bo_free(bo);
 
    mtx_lock(&shim_device.mem_lock);
+   _mesa_hash_table_u64_remove(shim_device.offset_map, bo->mem_addr);
    util_vma_heap_free(&shim_device.mem_heap, bo->mem_addr, bo->size);
    mtx_unlock(&shim_device.mem_lock);
    free(bo);
@@ -413,6 +422,15 @@ drm_shim_bo_get_mmap_offset(struct shim_fd *shim_fd, struct shim_bo *bo)
    return bo->mem_addr;
 }
 
+void
+drm_shim_init_iomem_region(off64_t offset, size_t size,
+                           void *(*mmap_handler)(size_t, int, int, off64_t))
+{
+   shim_device.iomem_region.mmap = mmap_handler;
+   shim_device.iomem_region.start = offset;
+   shim_device.iomem_region.size = size;
+}
+
 /* For mmap() on the DRM fd, look up the BO from the "offset" and map the BO's
  * fd.
  */
@@ -420,6 +438,12 @@ void *
 drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
               int fd, off64_t offset)
 {
+   if (shim_device.iomem_region.mmap &&
+       offset >= shim_device.iomem_region.start &&
+       offset + length <= shim_device.iomem_region.start + shim_device.iomem_region.size) {
+      return shim_device.iomem_region.mmap(length, prot, flags, offset);
+   }
+
    mtx_lock(&shim_device.mem_lock);
    struct shim_bo *bo = _mesa_hash_table_u64_search(shim_device.offset_map, offset);
    mtx_unlock(&shim_device.mem_lock);

@@ -26,14 +26,14 @@
 
 #include "fixed31_32.h"
 
+#define MAX_3DLUT 1
+
+#define MAX_INPUT_PIPE  1
+#define MAX_OUTPUT_PIPE 1
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-enum cm_type {
-    CM_DEGAM,
-    CM_REGAM,
-};
 
 struct bias_and_scale {
     uint32_t scale_red;
@@ -133,7 +133,7 @@ enum hw_point_position {
     /* hw point lays left from left (smaller) sw point */
     HW_POINT_POSITION_LEFT,
     /* hw point lays stays from right (bigger) sw point */
-    HW_POINT_POSITION_RIGHT
+    HW_POINT_POSITION_RIGHT,
 };
 
 struct gamma_point {
@@ -152,6 +152,12 @@ struct pixel_gamma_point {
 enum gamut_remap_select {
     GAMUT_REMAP_BYPASS = 0,
     GAMUT_REMAP_COMA_COEFF,
+};
+
+enum lut_dimension {
+    LUT_DIM_INVALID = 0,
+    LUT_DIM_9       = 9,
+    LUT_DIM_17      = 17,
 };
 
 struct vpe_rgb {
@@ -178,14 +184,14 @@ struct tetrahedral_params {
         struct tetrahedral_17x17x17 tetrahedral_17;
         struct tetrahedral_9x9x9    tetrahedral_9;
     };
-    bool use_tetrahedral_9;
-    bool use_12bits;
+    enum lut_dimension lut_dim;
+    bool               use_12bits;
 };
 
 enum vpe_lut_mode {
     LUT_BYPASS,
     LUT_RAM_A,
-    LUT_RAM_B
+    LUT_RAM_B,
 };
 
 #ifdef __cplusplus

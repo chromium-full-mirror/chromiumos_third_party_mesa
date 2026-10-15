@@ -35,7 +35,7 @@
 #include "zink_screen.h"
 #include "util/u_hash_table.h"
 
-#if !defined(__APPLE__) && !defined(_WIN32)
+#ifdef HAVE_LIBDRM
 #define ZINK_USE_DMABUF
 #include <xf86drm.h>
 #endif
@@ -130,7 +130,7 @@ bo_destroy(struct zink_screen *screen, struct pb_buffer *pbuf)
       simple_mtx_lock(&bo->u.real.export_lock);
       list_for_each_entry_safe(struct bo_export, export, &bo->u.real.exports, link) {
          struct drm_gem_close args = { .handle = export->gem_handle };
-         drmIoctl(export->drm_fd, DRM_IOCTL_GEM_CLOSE, &args);
+         drmIoctl(screen->drm_fd, DRM_IOCTL_GEM_CLOSE, &args);
          list_del(&export->link);
          free(export);
       }
@@ -156,6 +156,13 @@ bo_can_reclaim(struct zink_screen *screen, struct pb_buffer *pbuf)
 {
    struct zink_bo *bo = zink_bo(pbuf);
 
+   /* ensure that submit_count is checked to determine if the usage pointer is stale */
+   if (!zink_bo_has_usage(bo)) {
+      /* if (submit_count > 1) then the usage pointer is invalid */
+      bo->reads.u = NULL;
+      bo->writes.u = NULL;
+      return true;
+   }
    return zink_screen_usage_check_completion(screen, bo->reads.u) && zink_screen_usage_check_completion(screen, bo->writes.u);
 }
 
@@ -255,6 +262,9 @@ bo_create_internal(struct zink_screen *screen,
    struct zink_bo *bo = NULL;
    bool init_pb_cache;
 
+   /* all non-suballocated bo can cache */
+   init_pb_cache = !pNext;
+
    alignment = get_optimal_alignment(screen, size, alignment);
 
    VkMemoryAllocateFlagsInfo ai;
@@ -288,9 +298,6 @@ bo_create_internal(struct zink_screen *screen,
       return NULL;
    }
 
-   /* all non-suballocated bo can cache */
-   init_pb_cache = !pNext;
-
    if (!bo)
       bo = CALLOC(1, sizeof(struct zink_bo) + init_pb_cache * sizeof(struct pb_cache_entry));
    if (!bo) {
@@ -307,6 +314,9 @@ bo_create_internal(struct zink_screen *screen,
       }
       goto fail;
    }
+
+   VkImportMemoryHostPointerInfoEXT *hpi = vk_find_struct(&mai, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+   bo->u.real.is_user_ptr = hpi && hpi->pHostPointer;
 
    if (init_pb_cache) {
       bo->u.real.use_reusable_pool = true;
@@ -579,9 +589,9 @@ zink_bo_create(struct zink_screen *screen, uint64_t size, unsigned alignment, en
 
    //struct pb_slabs *slabs = ((flags & RADEON_FLAG_ENCRYPTED) && screen->info.has_tmz_support) ?
       //screen->bo_slabs_encrypted : screen->bo_slabs;
-   struct pb_slabs *slabs = screen->pb.bo_slabs;
+   struct pb_slabs *bo_slabs = screen->pb.bo_slabs;
 
-   struct pb_slabs *last_slab = &slabs[NUM_SLAB_ALLOCATORS - 1];
+   struct pb_slabs *last_slab = &bo_slabs[NUM_SLAB_ALLOCATORS - 1];
    unsigned max_slab_entry_size = 1 << (last_slab->min_order + last_slab->num_orders - 1);
 
    /* Sub-allocate small buffers from slabs. */
@@ -618,7 +628,7 @@ zink_bo_create(struct zink_screen *screen, uint64_t size, unsigned alignment, en
       bool reclaim_all = false;
       if (heap == ZINK_HEAP_DEVICE_LOCAL_VISIBLE && !screen->resizable_bar) {
          unsigned low_bound = 128 * 1024 * 1024; //128MB is a very small BAR
-         if (screen->info.driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+         if (zink_driverid(screen) == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
             low_bound *= 2; //nvidia has fat textures or something
          unsigned vk_heap_idx = screen->info.mem_props.memoryTypes[mem_type_idx].heapIndex;
          reclaim_all = screen->info.mem_props.memoryHeaps[vk_heap_idx].size <= low_bound;
@@ -640,6 +650,7 @@ zink_bo_create(struct zink_screen *screen, uint64_t size, unsigned alignment, en
       bo->base.base.size = size;
       memset(&bo->reads, 0, sizeof(bo->reads));
       memset(&bo->writes, 0, sizeof(bo->writes));
+      bo->unique_id = p_atomic_inc_return(&screen->pb.next_bo_unique_id);
       assert(alignment <= 1 << bo->base.base.alignment_log2);
 
       return &bo->base;
@@ -703,6 +714,7 @@ zink_bo_map(struct zink_screen *screen, struct zink_bo *bo)
       offset = bo->offset - real->offset;
    }
 
+   p_atomic_inc(&real->u.real.map_count);
    cpu = p_atomic_read(&real->u.real.cpu_ptr);
    if (!cpu) {
       simple_mtx_lock(&real->lock);
@@ -714,6 +726,7 @@ zink_bo_map(struct zink_screen *screen, struct zink_bo *bo)
          if (result != VK_SUCCESS) {
             mesa_loge("ZINK: vkMapMemory failed (%s)", vk_Result_to_str(result));
             simple_mtx_unlock(&real->lock);
+            p_atomic_dec(&real->u.real.map_count);
             return NULL;
          }
          if (unlikely(zink_debug & ZINK_DEBUG_MAP)) {
@@ -724,7 +737,6 @@ zink_bo_map(struct zink_screen *screen, struct zink_bo *bo)
       }
       simple_mtx_unlock(&real->lock);
    }
-   p_atomic_inc(&real->u.real.map_count);
 
    return (uint8_t*)cpu + offset;
 }
@@ -737,12 +749,21 @@ zink_bo_unmap(struct zink_screen *screen, struct zink_bo *bo)
    assert(real->u.real.map_count != 0 && "too many unmaps");
 
    if (p_atomic_dec_zero(&real->u.real.map_count)) {
+      simple_mtx_lock(&real->lock);
+      void *cpu_ptr = real->u.real.cpu_ptr;
       p_atomic_set(&real->u.real.cpu_ptr, NULL);
-      if (unlikely(zink_debug & ZINK_DEBUG_MAP)) {
-         p_atomic_add(&screen->mapped_vram, -real->base.base.size);
-         mesa_loge("UNMAP(%"PRIu64") TOTAL(%"PRIu64")", real->base.base.size, screen->mapped_vram);
+
+      if (p_atomic_read(&real->u.real.map_count) == 0) {
+         if (unlikely(zink_debug & ZINK_DEBUG_MAP)) {
+            p_atomic_add(&screen->mapped_vram, -real->base.base.size);
+            mesa_loge("UNMAP(%"PRIu64") TOTAL(%"PRIu64")", real->base.base.size, screen->mapped_vram);
+         }
+
+         VKSCR(UnmapMemory)(screen->dev, real->mem);
+      } else {
+         p_atomic_set(&real->u.real.cpu_ptr, cpu_ptr);
       }
-      VKSCR(UnmapMemory)(screen->dev, real->mem);
+      simple_mtx_unlock(&real->lock);
    }
 }
 
@@ -751,15 +772,52 @@ static void
 track_freed_sparse_bo(struct zink_context *ctx, struct zink_sparse_backing *backing)
 {
    pipe_reference(NULL, &backing->bo->base.base.reference);
-   util_dynarray_append(&ctx->batch.state->freed_sparse_backing_bos, struct zink_bo*, backing->bo);
+   util_dynarray_append(&ctx->bs->freed_sparse_backing_bos, backing->bo);
+}
+
+static VkTimelineSemaphoreSubmitInfo
+init_timeline_wait(struct zink_context *ctx, struct zink_resource *res, bool commit, VkSemaphore *wait)
+{
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+
+   VkTimelineSemaphoreSubmitInfo timeline = {
+      VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+      NULL,
+      1,
+      &screen->curr_batch
+   };
+
+   /* nothing to do here */
+   if (*wait)
+      return timeline;
+
+   /* no usage = no wait */
+   if (!zink_resource_has_usage(res) || zink_resource_usage_check_completion_fast(screen, res, ZINK_RESOURCE_ACCESS_RW))
+      return timeline;
+
+   if (zink_resource_usage_is_unflushed(res) && !zink_resource_usage_matches(res, ctx->bs)) {
+      /* assuming this is a batch that is doing an async submit: unlock wait for that to finish */
+      simple_mtx_unlock(screen->queue_lock);
+      /* note that this can deadlock if multi-context */
+      zink_resource_usage_unflushed_wait(ctx, res, ZINK_RESOURCE_ACCESS_RW);
+      /* make sure to lock again and take queue ownership */
+      simple_mtx_lock(screen->queue_lock);
+   }
+   *wait = screen->sem;
+   timeline.pWaitSemaphoreValues = &screen->curr_batch;
+
+   return timeline;
 }
 
 static VkSemaphore
-buffer_commit_single(struct zink_screen *screen, struct zink_resource *res, struct zink_bo *bo, uint32_t bo_offset, uint32_t offset, uint32_t size, bool commit, VkSemaphore wait)
+buffer_commit_single(struct zink_context *ctx, struct zink_resource *res, struct zink_bo *bo, uint32_t bo_offset, uint32_t offset, uint32_t size, bool commit, VkSemaphore wait)
 {
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
    VkSemaphore sem = zink_create_semaphore(screen);
+   VkTimelineSemaphoreSubmitInfo timeline = init_timeline_wait(ctx, res, commit, &wait);
    VkBindSparseInfo sparse = {0};
    sparse.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+   sparse.pNext = &timeline;
    sparse.bufferBindCount = res->obj->storage_buffer ? 2 : 1;
    sparse.waitSemaphoreCount = !!wait;
    sparse.pWaitSemaphores = &wait;
@@ -798,13 +856,13 @@ buffer_bo_commit(struct zink_context *ctx, struct zink_resource *res, uint32_t o
    assert(offset % ZINK_SPARSE_BUFFER_PAGE_SIZE == 0);
    assert(offset <= bo->base.base.size);
    assert(size <= bo->base.base.size - offset);
-   assert(size % ZINK_SPARSE_BUFFER_PAGE_SIZE == 0 || offset + size == bo->base.base.size);
+   assert(size % ZINK_SPARSE_BUFFER_PAGE_SIZE == 0 || offset + size == res->obj->size);
 
    struct zink_sparse_commitment *comm = bo->u.sparse.commitments;
 
    uint32_t va_page = offset / ZINK_SPARSE_BUFFER_PAGE_SIZE;
    uint32_t end_va_page = va_page + DIV_ROUND_UP(size, ZINK_SPARSE_BUFFER_PAGE_SIZE);
-   VkSemaphore cur_sem = VK_NULL_HANDLE;
+   VkSemaphore cur_sem = *sem;
    if (commit) {
       while (va_page < end_va_page) {
          uint32_t span_va_page;
@@ -831,10 +889,12 @@ buffer_bo_commit(struct zink_context *ctx, struct zink_resource *res, uint32_t o
                ok = false;
                goto out;
             }
-            cur_sem = buffer_commit_single(screen, res, backing->bo, backing_start,
+            cur_sem = buffer_commit_single(ctx, res, backing->bo, backing_start,
                                            (uint64_t)span_va_page * ZINK_SPARSE_BUFFER_PAGE_SIZE,
                                            (uint64_t)backing_size * ZINK_SPARSE_BUFFER_PAGE_SIZE, true, cur_sem);
-            if (!cur_sem) {
+            if (cur_sem) {
+               util_dynarray_append(&ctx->bs->tracked_semaphores, cur_sem);
+            } else {
                ok = sparse_backing_free(screen, bo, backing, backing_start, backing_size);
                assert(ok && "sufficient memory should already be allocated");
 
@@ -866,10 +926,12 @@ buffer_bo_commit(struct zink_context *ctx, struct zink_resource *res, uint32_t o
          }
 
          if (!done) {
-            cur_sem = buffer_commit_single(screen, res, NULL, 0,
+            cur_sem = buffer_commit_single(ctx, res, NULL, 0,
                                            (uint64_t)base_page * ZINK_SPARSE_BUFFER_PAGE_SIZE,
                                            (uint64_t)(end_va_page - base_page) * ZINK_SPARSE_BUFFER_PAGE_SIZE, false, cur_sem);
-            if (!cur_sem) {
+            if (cur_sem) {
+               util_dynarray_append(&ctx->bs->tracked_semaphores, cur_sem);
+            } else {
                ok = false;
                goto out;
             }
@@ -906,11 +968,14 @@ out:
 }
 
 static VkSemaphore
-texture_commit_single(struct zink_screen *screen, struct zink_resource *res, VkSparseImageMemoryBind *ibind, unsigned num_binds, bool commit, VkSemaphore wait)
+texture_commit_single(struct zink_context *ctx, struct zink_resource *res, VkSparseImageMemoryBind *ibind, unsigned num_binds, bool commit, VkSemaphore wait)
 {
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
    VkSemaphore sem = zink_create_semaphore(screen);
+   VkTimelineSemaphoreSubmitInfo timeline = init_timeline_wait(ctx, res, commit, &wait);
    VkBindSparseInfo sparse = {0};
    sparse.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+   sparse.pNext = &timeline;
    sparse.imageBindCount = 1;
    sparse.waitSemaphoreCount = !!wait;
    sparse.pWaitSemaphores = &wait;
@@ -931,11 +996,14 @@ texture_commit_single(struct zink_screen *screen, struct zink_resource *res, VkS
 }
 
 static VkSemaphore
-texture_commit_miptail(struct zink_screen *screen, struct zink_resource *res, struct zink_bo *bo, uint32_t bo_offset, uint32_t offset, bool commit, VkSemaphore wait)
+texture_commit_miptail(struct zink_context *ctx, struct zink_resource *res, struct zink_bo *bo, uint32_t bo_offset, uint32_t offset, bool commit, VkSemaphore wait)
 {
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
    VkSemaphore sem = zink_create_semaphore(screen);
+   VkTimelineSemaphoreSubmitInfo timeline = init_timeline_wait(ctx, res, commit, &wait);
    VkBindSparseInfo sparse = {0};
    sparse.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+   sparse.pNext = &timeline;
    sparse.imageOpaqueBindCount = 1;
    sparse.waitSemaphoreCount = !!wait;
    sparse.pWaitSemaphores = &wait;
@@ -949,7 +1017,7 @@ texture_commit_miptail(struct zink_screen *screen, struct zink_resource *res, st
 
    VkSparseMemoryBind mem_bind;
    mem_bind.resourceOffset = offset;
-   mem_bind.size = MIN2(ZINK_SPARSE_BUFFER_PAGE_SIZE, res->sparse.imageMipTailSize - offset);
+   mem_bind.size = res->sparse.imageMipTailSize;
    mem_bind.memory = commit ? (bo->mem ? bo->mem : bo->u.slab.real->mem) : VK_NULL_HANDLE;
    mem_bind.memoryOffset = bo_offset + (commit ? (bo->mem ? 0 : bo->offset) : 0);
    mem_bind.flags = 0;
@@ -968,12 +1036,9 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
    bool ok = true;
    struct zink_screen *screen = zink_screen(ctx->base.screen);
    struct zink_bo *bo = res->obj->bo;
-   VkSemaphore cur_sem = VK_NULL_HANDLE;
+   VkSemaphore cur_sem = *sem;
 
-   if (screen->faked_e5sparse && res->base.b.format == PIPE_FORMAT_R9G9B9E5_FLOAT)
-      return true;
-
-   simple_mtx_lock(&screen->queue_lock);
+   simple_mtx_lock(screen->queue_lock);
    simple_mtx_lock(&bo->lock);
    if (res->base.b.target == PIPE_BUFFER) {
       ok = buffer_bo_commit(ctx, res, box->x, box->width, commit, &cur_sem);
@@ -987,10 +1052,12 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
    assert(gwidth && gheight && gdepth);
 
    struct zink_sparse_commitment *comm = bo->u.sparse.commitments;
-   VkImageSubresource subresource = { res->aspect, level, 0 };
-   unsigned nwidth = DIV_ROUND_UP(box->width, gwidth);
-   unsigned nheight = DIV_ROUND_UP(box->height, gheight);
-   unsigned ndepth = DIV_ROUND_UP(box->depth, gdepth);
+   bool is_miptail_only = level >= res->sparse.imageMipTailFirstLod;
+   unsigned miptail_clamped_level = level >= res->sparse.imageMipTailFirstLod ? res->sparse.imageMipTailFirstLod : level;
+   VkImageSubresource subresource = { res->aspect, miptail_clamped_level, 0 };
+   unsigned nwidth = is_miptail_only ? 1 : DIV_ROUND_UP(box->width, gwidth);
+   unsigned nheight = is_miptail_only ? 1 : DIV_ROUND_UP(box->height, gheight);
+   unsigned ndepth = is_miptail_only ? 1 : DIV_ROUND_UP(box->depth, gdepth);
    VkExtent3D lastBlockExtent = {
       (box->width % gwidth) ? box->width % gwidth : gwidth,
       (box->height % gheight) ? box->height % gheight : gheight,
@@ -1003,10 +1070,10 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
    unsigned i = 0;
    bool commits_pending = false;
    uint32_t va_page_offset = 0;
-   for (unsigned l = 0; l < level; l++) {
-      unsigned mipwidth = DIV_ROUND_UP(MAX2(res->base.b.width0 >> l, 1), gwidth);
-      unsigned mipheight = DIV_ROUND_UP(MAX2(res->base.b.height0 >> l, 1), gheight);
-      unsigned mipdepth = DIV_ROUND_UP(res->base.b.array_size > 1 ? res->base.b.array_size : MAX2(res->base.b.depth0 >> l, 1), gdepth);
+   for (unsigned l = 0; l < miptail_clamped_level; l++) {
+      unsigned mipwidth = DIV_ROUND_UP(u_minify(res->base.b.width0, l), gwidth);
+      unsigned mipheight = DIV_ROUND_UP(u_minify(res->base.b.height0, l), gheight);
+      unsigned mipdepth = DIV_ROUND_UP(res->base.b.array_size > 1 ? res->base.b.array_size : u_minify(res->base.b.depth0, l), gdepth);
       va_page_offset += mipwidth * mipheight * mipdepth;
    }
    for (unsigned d = 0; d < ndepth; d++) {
@@ -1014,23 +1081,37 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
          for (unsigned w = 0; w < nwidth; w++) {
             ibind[i].subresource = subresource;
             ibind[i].flags = 0;
-            // Offset
-            ibind[i].offset.x = w * gwidth;
-            ibind[i].offset.y = h * gheight;
-            if (res->base.b.array_size > 1) {
-               ibind[i].subresource.arrayLayer = d * gdepth;
+            if (is_miptail_only) {
+               ibind[i].offset.x = 0;
+               ibind[i].offset.y = 0;
                ibind[i].offset.z = 0;
+               ibind[i].subresource.arrayLayer = 0;
+               ibind[i].extent.width = u_minify(res->base.b.width0, miptail_clamped_level);
+               ibind[i].extent.height = u_minify(res->base.b.height0, miptail_clamped_level);
+               ibind[i].extent.depth = u_minify(res->base.b.depth0, miptail_clamped_level);
             } else {
-               ibind[i].offset.z = d * gdepth;
+               // Offset
+               ibind[i].offset.x = w * gwidth;
+               ibind[i].offset.y = h * gheight;
+               if (res->base.b.array_size > 1) {
+                  ibind[i].subresource.arrayLayer = d * gdepth;
+                  ibind[i].offset.z = 0;
+               } else {
+                  ibind[i].offset.z = d * gdepth;
+               }
+               // Size of the page
+               ibind[i].extent.width = (w == nwidth - 1) ? lastBlockExtent.width : gwidth;
+               ibind[i].extent.height = (h == nheight - 1) ? lastBlockExtent.height : gheight;
+               ibind[i].extent.depth = (d == ndepth - 1 && res->base.b.target != PIPE_TEXTURE_CUBE) ? lastBlockExtent.depth : gdepth;
             }
-            // Size of the page
-            ibind[i].extent.width = (w == nwidth - 1) ? lastBlockExtent.width : gwidth;
-            ibind[i].extent.height = (h == nheight - 1) ? lastBlockExtent.height : gheight;
-            ibind[i].extent.depth = (d == ndepth - 1 && res->base.b.target != PIPE_TEXTURE_CUBE) ? lastBlockExtent.depth : gdepth;
-            uint32_t va_page = va_page_offset +
-                              (d + (box->z / gdepth)) * ((MAX2(res->base.b.width0 >> level, 1) / gwidth) * (MAX2(res->base.b.height0 >> level, 1) / gheight)) +
-                              (h + (box->y / gheight)) * (MAX2(res->base.b.width0 >> level, 1) / gwidth) +
-                              (w + (box->x / gwidth));
+            uint32_t va_page = va_page_offset;
+            /* single miptail binds use the base miptail page */
+            if (!is_miptail_only) {
+               va_page +=
+                  (d + (box->z / gdepth)) * (u_minify(res->base.b.width0, miptail_clamped_level) / gwidth) * (u_minify(res->base.b.height0, miptail_clamped_level) / gheight) +
+                  (h + (box->y / gheight)) * (u_minify(res->base.b.width0, miptail_clamped_level) / gwidth) +
+                  (w + (box->x / gwidth));
+            }
 
             uint32_t end_va_page = va_page + 1;
 
@@ -1058,10 +1139,16 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
                         goto out;
                      }
                      if (level >= res->sparse.imageMipTailFirstLod) {
-                        uint32_t offset = res->sparse.imageMipTailOffset + d * res->sparse.imageMipTailStride;
-                        cur_sem = texture_commit_miptail(screen, res, backing[i]->bo, backing_start[i], offset, commit, cur_sem);
-                        if (!cur_sem)
-                           goto out;
+                        uint32_t offset = res->sparse.imageMipTailOffset;
+                        cur_sem = texture_commit_miptail(ctx, res, backing[i]->bo, backing_start[i], offset, commit, cur_sem);
+                        if (cur_sem) {
+                           util_dynarray_append(&ctx->bs->tracked_semaphores,
+                                                cur_sem);
+                           res->obj->miptail_commits++;
+                        } else {
+                           ok = false;
+                        }
+                        goto out;
                      } else {
                         ibind[i].memory = backing[i]->bo->mem ? backing[i]->bo->mem : backing[i]->bo->u.slab.real->mem;
                         ibind[i].memoryOffset = backing_start[i] * ZINK_SPARSE_BUFFER_PAGE_SIZE +
@@ -1106,10 +1193,24 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
                      backing_size[i]++;
                   }
                   if (level >= res->sparse.imageMipTailFirstLod) {
-                     uint32_t offset = res->sparse.imageMipTailOffset + d * res->sparse.imageMipTailStride;
-                     cur_sem = texture_commit_miptail(screen, res, NULL, 0, offset, commit, cur_sem);
-                     if (!cur_sem)
-                        goto out;
+                     uint32_t offset = res->sparse.imageMipTailOffset;
+                     assert(res->obj->miptail_commits);
+                     res->obj->miptail_commits--;
+                     if (!res->obj->miptail_commits) {
+                        cur_sem = texture_commit_miptail(ctx, res, NULL, 0, offset, commit, cur_sem);
+                        if (cur_sem) {
+                           util_dynarray_append(&ctx->bs->tracked_semaphores,
+                                                cur_sem);
+                        }
+                        else
+                           ok = false;
+                        if (!sparse_backing_free(screen, backing[i]->bo, backing[i], backing_start[i], backing_size[i])) {
+                           /* Couldn't allocate tracking data structures, so we have to leak */
+                           fprintf(stderr, "zink: leaking sparse backing memory\n");
+                           ok = false;
+                        }
+                     }
+                     goto out;
                   } else {
                      commits_pending = true;
                   }
@@ -1117,8 +1218,10 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
                }
             }
             if (i == ARRAY_SIZE(ibind)) {
-               cur_sem = texture_commit_single(screen, res, ibind, ARRAY_SIZE(ibind), commit, cur_sem);
-               if (!cur_sem) {
+               cur_sem = texture_commit_single(ctx, res, ibind, ARRAY_SIZE(ibind), commit, cur_sem);
+               if (cur_sem) {
+                  util_dynarray_append(&ctx->bs->tracked_semaphores, cur_sem);
+               } else {
                   for (unsigned s = 0; s < i; s++) {
                      ok = sparse_backing_free(screen, backing[s]->bo, backing[s], backing_start[s], backing_size[s]);
                      if (!ok) {
@@ -1136,8 +1239,10 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
       }
    }
    if (commits_pending) {
-      cur_sem = texture_commit_single(screen, res, ibind, i, commit, cur_sem);
-      if (!cur_sem) {
+      cur_sem = texture_commit_single(ctx, res, ibind, i, commit, cur_sem);
+      if (cur_sem) {
+         util_dynarray_append(&ctx->bs->tracked_semaphores, cur_sem);
+      } else {
          for (unsigned s = 0; s < i; s++) {
             ok = sparse_backing_free(screen, backing[s]->bo, backing[s], backing_start[s], backing_size[s]);
             if (!ok) {
@@ -1151,7 +1256,7 @@ zink_bo_commit(struct zink_context *ctx, struct zink_resource *res, unsigned lev
 out:
 
    simple_mtx_unlock(&bo->lock);
-   simple_mtx_unlock(&screen->queue_lock);
+   simple_mtx_unlock(screen->queue_lock);
    *sem = cur_sem;
    return ok;
 }
@@ -1178,7 +1283,7 @@ zink_bo_get_kms_handle(struct zink_screen *screen, struct zink_bo *bo, int fd, u
    if (success) {
       list_addtail(&export->link, &bo->u.real.exports);
       export->gem_handle = *handle;
-      export->drm_fd = screen->drm_fd;
+      export->drm_fd = fd;
    } else {
       mesa_loge("zink: failed drmPrimeFDToHandle %s", strerror(errno));
       FREE(export);
@@ -1200,7 +1305,6 @@ static struct pb_slab *
 bo_slab_alloc(void *priv, unsigned mem_type_idx, unsigned entry_size, unsigned group_index, bool encrypted)
 {
    struct zink_screen *screen = priv;
-   uint32_t base_id;
    unsigned slab_size = 0;
    struct zink_slab *slab = CALLOC_STRUCT(zink_slab);
 
@@ -1256,7 +1360,6 @@ bo_slab_alloc(void *priv, unsigned mem_type_idx, unsigned entry_size, unsigned g
 
    list_inithead(&slab->base.free);
 
-   base_id = p_atomic_fetch_add(&screen->pb.next_bo_unique_id, slab->base.num_entries);
    for (unsigned i = 0; i < slab->base.num_entries; ++i) {
       struct zink_bo *bo = &slab->entries[i];
 
@@ -1265,7 +1368,6 @@ bo_slab_alloc(void *priv, unsigned mem_type_idx, unsigned entry_size, unsigned g
       bo->base.base.size = entry_size;
       bo->base.vtbl = &bo_slab_vtbl;
       bo->offset = slab->buffer->offset + i * entry_size;
-      bo->unique_id = base_id + i;
       bo->u.slab.entry.slab = &slab->base;
 
       if (slab->buffer->mem) {

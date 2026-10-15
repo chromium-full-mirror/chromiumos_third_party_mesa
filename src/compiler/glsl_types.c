@@ -240,6 +240,22 @@ glsl_contains_double(const glsl_type *t)
 }
 
 bool
+glsl_type_contains_32bit(const glsl_type *t)
+{
+   if (glsl_type_is_array(t)) {
+      return glsl_type_contains_32bit(t->fields.array);
+   } else if (glsl_type_is_struct(t) || glsl_type_is_interface(t)) {
+      for (unsigned int i = 0; i < t->length; i++) {
+         if (glsl_type_contains_32bit(t->fields.structure[i].type))
+            return true;
+      }
+      return false;
+   } else {
+      return glsl_type_is_32bit(t);
+   }
+}
+
+bool
 glsl_type_contains_64bit(const glsl_type *t)
 {
    if (glsl_type_is_array(t)) {
@@ -331,6 +347,12 @@ glsl_get_base_glsl_type(const glsl_type *t)
       return &glsl_type_builtin_float16_t;
    case GLSL_TYPE_DOUBLE:
       return &glsl_type_builtin_double;
+   case GLSL_TYPE_BFLOAT16:
+      return &glsl_type_builtin_bfloat16_t;
+   case GLSL_TYPE_FLOAT_E4M3FN:
+      return &glsl_type_builtin_e4m3fn_t;
+   case GLSL_TYPE_FLOAT_E5M2:
+      return &glsl_type_builtin_e5m2_t;
    case GLSL_TYPE_BOOL:
       return &glsl_type_builtin_bool;
    case GLSL_TYPE_UINT64:
@@ -368,6 +390,9 @@ glsl_get_bare_type(const glsl_type *t)
    case GLSL_TYPE_UINT16:
    case GLSL_TYPE_INT16:
    case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
    case GLSL_TYPE_UINT:
    case GLSL_TYPE_INT:
    case GLSL_TYPE_FLOAT:
@@ -407,7 +432,7 @@ glsl_get_bare_type(const glsl_type *t)
       return t;
    }
 
-   unreachable("Invalid base type");
+   UNREACHABLE("Invalid base type");
 }
 
 const glsl_type *
@@ -539,7 +564,7 @@ glsl_cmat_use_to_string(enum glsl_cmat_use use)
    case GLSL_CMAT_USE_B:           return "B";
    case GLSL_CMAT_USE_ACCUMULATOR: return "ACCUMULATOR";
    default:
-      unreachable("invalid cooperative matrix use");
+      UNREACHABLE("invalid cooperative matrix use");
    }
 };
 
@@ -577,6 +602,9 @@ glsl_ ## vname ## _type (unsigned components)    \
 
 VECN(components, float, vec)
 VECN(components, float16_t, f16vec)
+VECN(components, bfloat16_t, bf16vec)
+VECN(components, e4m3fn_t, e4m3fnvec)
+VECN(components, e5m2_t, e5m2vec)
 VECN(components, double, dvec)
 VECN(components, int, ivec)
 VECN(components, uint, uvec)
@@ -625,6 +653,12 @@ glsl_simple_explicit_type(unsigned base_type, unsigned rows, unsigned columns,
          return glsl_vec_type(rows);
       case GLSL_TYPE_FLOAT16:
          return glsl_f16vec_type(rows);
+      case GLSL_TYPE_BFLOAT16:
+         return glsl_bf16vec_type(rows);
+      case GLSL_TYPE_FLOAT_E4M3FN:
+         return glsl_e4m3fnvec_type(rows);
+      case GLSL_TYPE_FLOAT_E5M2:
+         return glsl_e5m2vec_type(rows);
       case GLSL_TYPE_DOUBLE:
          return glsl_dvec_type(rows);
       case GLSL_TYPE_BOOL:
@@ -720,17 +754,7 @@ struct PACKED explicit_matrix_key {
    uintptr_t row_major;
 };
 
-static uint32_t
-hash_explicit_matrix_key(const void *a)
-{
-   return _mesa_hash_data(a, sizeof(struct explicit_matrix_key));
-}
-
-static bool
-compare_explicit_matrix_key(const void *a, const void *b)
-{
-   return memcmp(a, b, sizeof(struct explicit_matrix_key)) == 0;
-}
+DERIVE_HASH_TABLE(explicit_matrix_key);
 
 static const glsl_type *
 get_explicit_matrix_instance(unsigned int base_type, unsigned int rows, unsigned int columns,
@@ -757,7 +781,7 @@ get_explicit_matrix_instance(unsigned int base_type, unsigned int rows, unsigned
    key.explicit_alignment = explicit_alignment;
    key.row_major = row_major;
 
-   const uint32_t key_hash = hash_explicit_matrix_key(&key);
+   const uint32_t key_hash = explicit_matrix_key_hash(&key);
 
    simple_mtx_lock(&glsl_type_cache_mutex);
    assert(glsl_type_cache.users > 0);
@@ -765,7 +789,7 @@ get_explicit_matrix_instance(unsigned int base_type, unsigned int rows, unsigned
 
    if (glsl_type_cache.explicit_matrix_types == NULL) {
       glsl_type_cache.explicit_matrix_types =
-         _mesa_hash_table_create(mem_ctx, hash_explicit_matrix_key, compare_explicit_matrix_key);
+         explicit_matrix_key_table_create(mem_ctx);
    }
    struct hash_table *explicit_matrix_types = glsl_type_cache.explicit_matrix_types;
 
@@ -925,7 +949,7 @@ glsl_sampler_type(enum glsl_sampler_dim dim, bool shadow,
       return &glsl_type_builtin_error;
    }
 
-   unreachable("switch statement above should be complete");
+   UNREACHABLE("switch statement above should be complete");
 }
 
 const glsl_type *
@@ -1047,6 +1071,8 @@ glsl_texture_type(enum glsl_sampler_dim dim, bool array, enum glsl_base_type typ
          return (array ? &glsl_type_builtin_error : &glsl_type_builtin_vtexture3D);
       case GLSL_SAMPLER_DIM_BUF:
          return (array ? &glsl_type_builtin_error : &glsl_type_builtin_vtextureBuffer);
+      case GLSL_SAMPLER_DIM_MS:
+         return (array ? &glsl_type_builtin_vtexture2DMSArray : &glsl_type_builtin_vtexture2DMS);
       default:
          return &glsl_type_builtin_error;
       }
@@ -1054,7 +1080,7 @@ glsl_texture_type(enum glsl_sampler_dim dim, bool array, enum glsl_base_type typ
       return &glsl_type_builtin_error;
    }
 
-   unreachable("switch statement above should be complete");
+   UNREACHABLE("switch statement above should be complete");
 }
 
 const glsl_type *
@@ -1217,6 +1243,8 @@ glsl_image_type(enum glsl_sampler_dim dim, bool array, enum glsl_base_type type)
          return (array ? &glsl_type_builtin_error : &glsl_type_builtin_vimage3D);
       case GLSL_SAMPLER_DIM_BUF:
          return (array ? &glsl_type_builtin_error : &glsl_type_builtin_vbuffer);
+      case GLSL_SAMPLER_DIM_MS:
+         return (array ? &glsl_type_builtin_vimage2DMSArray : &glsl_type_builtin_vimage2DMS);
       default:
          return &glsl_type_builtin_error;
       }
@@ -1224,7 +1252,7 @@ glsl_image_type(enum glsl_sampler_dim dim, bool array, enum glsl_base_type type)
       return &glsl_type_builtin_error;
    }
 
-   unreachable("switch statement above should be complete");
+   UNREACHABLE("switch statement above should be complete");
 }
 
 struct PACKED array_key {
@@ -1233,17 +1261,7 @@ struct PACKED array_key {
    uintptr_t explicit_stride;
 };
 
-static uint32_t
-hash_array_key(const void *a)
-{
-   return _mesa_hash_data(a, sizeof(struct array_key));
-}
-
-static bool
-compare_array_key(const void *a, const void *b)
-{
-   return memcmp(a, b, sizeof(struct array_key)) == 0;
-}
+DERIVE_HASH_TABLE(array_key);
 
 const glsl_type *
 glsl_array_type(const glsl_type *element,
@@ -1258,15 +1276,14 @@ glsl_array_type(const glsl_type *element,
    key.array_size = array_size;
    key.explicit_stride = explicit_stride;
 
-   const uint32_t key_hash = hash_array_key(&key);
+   const uint32_t key_hash = array_key_hash(&key);
 
    simple_mtx_lock(&glsl_type_cache_mutex);
    assert(glsl_type_cache.users > 0);
    void *mem_ctx = glsl_type_cache.mem_ctx;
 
    if (glsl_type_cache.array_types == NULL) {
-      glsl_type_cache.array_types =
-         _mesa_hash_table_create(mem_ctx, hash_array_key, compare_array_key);
+      glsl_type_cache.array_types = array_key_table_create(mem_ctx);
    }
    struct hash_table *array_types = glsl_type_cache.array_types;
 
@@ -1488,6 +1505,9 @@ glsl_record_compare(const glsl_type *a, const glsl_type *b, bool match_name,
          return false;
       if (a->fields.structure[i].xfb_stride
           != b->fields.structure[i].xfb_stride)
+         return false;
+      if (a->fields.structure[i].per_primitive
+          != b->fields.structure[i].per_primitive)
          return false;
    }
 
@@ -1743,6 +1763,9 @@ glsl_get_component_slots(const glsl_type *t)
    case GLSL_TYPE_INT16:
    case GLSL_TYPE_FLOAT:
    case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
    case GLSL_TYPE_BOOL:
       return glsl_get_components(t);
 
@@ -1795,6 +1818,9 @@ glsl_get_component_slots_aligned(const glsl_type *t, unsigned offset)
    case GLSL_TYPE_INT16:
    case GLSL_TYPE_FLOAT:
    case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
    case GLSL_TYPE_BOOL:
       return glsl_get_components(t);
 
@@ -1969,7 +1995,7 @@ glsl_varying_count(const glsl_type *t)
 unsigned
 glsl_get_std140_base_alignment(const glsl_type *t, bool row_major)
 {
-   unsigned N = glsl_type_is_64bit(t) ? 8 : 4;
+   unsigned N = glsl_type_is_64bit(t) ? 8 : (glsl_type_is_16bit(t) ? 2 : 4);
 
    /* (1) If the member is a scalar consuming <N> basic machine units, the
     *     base alignment is <N>.
@@ -2088,7 +2114,7 @@ glsl_get_std140_base_alignment(const glsl_type *t, bool row_major)
 unsigned
 glsl_get_std140_size(const glsl_type *t, bool row_major)
 {
-   unsigned N = glsl_type_is_64bit(t) ? 8 : 4;
+   unsigned N = glsl_type_is_64bit(t) ? 8 : (glsl_type_is_16bit(t) ? 2 : 4);
 
    /* (1) If the member is a scalar consuming <N> basic machine units, the
     *     base alignment is <N>.
@@ -2300,7 +2326,7 @@ glsl_get_explicit_std140_type(const glsl_type *t, bool row_major)
       free(fields);
       return type;
    } else {
-      unreachable("Invalid type for UBO or SSBO");
+      UNREACHABLE("Invalid type for UBO or SSBO");
    }
 }
 
@@ -2308,7 +2334,7 @@ unsigned
 glsl_get_std430_base_alignment(const glsl_type *t, bool row_major)
 {
 
-   unsigned N = glsl_type_is_64bit(t) ? 8 : 4;
+   unsigned N = glsl_type_is_64bit(t) ? 8 : (glsl_type_is_16bit(t) ? 2 : 4);
 
    /* (1) If the member is a scalar consuming <N> basic machine units, the
     *     base alignment is <N>.
@@ -2417,7 +2443,7 @@ glsl_get_std430_base_alignment(const glsl_type *t, bool row_major)
 unsigned
 glsl_get_std430_array_stride(const glsl_type *t, bool row_major)
 {
-   unsigned N = glsl_type_is_64bit(t) ? 8 : 4;
+   unsigned N = glsl_type_is_64bit(t) ? 8 : (glsl_type_is_16bit(t) ? 2 : 4);
 
    /* Notice that the array stride of a vec3 is not 3 * N but 4 * N.
     * See OpenGL 4.30 spec, section 7.6.2.2 "Standard Uniform Block Layout"
@@ -2505,7 +2531,7 @@ glsl_get_explicit_size(const glsl_type *t, bool align_to_stride)
 unsigned
 glsl_get_std430_size(const glsl_type *t, bool row_major)
 {
-   unsigned N = glsl_type_is_64bit(t) ? 8 : 4;
+   unsigned N = glsl_type_is_64bit(t) ? 8 : (glsl_type_is_16bit(t) ? 2 : 4);
 
    /* OpenGL 4.30 spec, section 7.6.2.2 "Standard Uniform Block Layout":
     *
@@ -2664,7 +2690,7 @@ glsl_get_explicit_std430_type(const glsl_type *t, bool row_major)
       free(fields);
       return type;
    } else {
-      unreachable("Invalid type for SSBO");
+      UNREACHABLE("Invalid type for SSBO");
    }
 }
 
@@ -2777,7 +2803,7 @@ glsl_get_explicit_type_for_size_align(const glsl_type *t,
                                        t->matrix_columns, stride, false,
                                        *alignment);
    } else {
-      unreachable("Unhandled type.");
+      UNREACHABLE("Unhandled type.");
    }
 }
 
@@ -2840,7 +2866,7 @@ glsl_type_replace_vec3_with_vec4(const glsl_type *t)
       free(fields);
       return type;
    } else {
-      unreachable("Unhandled type.");
+      UNREACHABLE("Unhandled type.");
    }
 }
 
@@ -2881,6 +2907,9 @@ glsl_count_vec4_slots(const glsl_type *t, bool is_gl_vertex_input, bool is_bindl
    case GLSL_TYPE_INT16:
    case GLSL_TYPE_FLOAT:
    case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
    case GLSL_TYPE_BOOL:
       return t->matrix_columns;
    case GLSL_TYPE_DOUBLE:
@@ -2979,7 +3008,7 @@ glsl_count_dword_slots(const glsl_type *t, bool is_bindless)
    case GLSL_TYPE_VOID:
    case GLSL_TYPE_ERROR:
    default:
-      unreachable("invalid type in st_glsl_type_dword_size()");
+      UNREACHABLE("invalid type in st_glsl_type_dword_size()");
    }
 
    return 0;
@@ -3085,6 +3114,9 @@ encode_type_to_blob(struct blob *blob, const glsl_type *type)
    case GLSL_TYPE_INT:
    case GLSL_TYPE_FLOAT:
    case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
    case GLSL_TYPE_DOUBLE:
    case GLSL_TYPE_UINT8:
    case GLSL_TYPE_INT8:
@@ -3205,6 +3237,9 @@ decode_type_from_blob(struct blob_reader *blob)
    case GLSL_TYPE_INT:
    case GLSL_TYPE_FLOAT:
    case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
    case GLSL_TYPE_DOUBLE:
    case GLSL_TYPE_UINT8:
    case GLSL_TYPE_INT8:
@@ -3397,7 +3432,7 @@ glsl_get_sampler_dim_coordinate_components(enum glsl_sampler_dim dim)
    case GLSL_SAMPLER_DIM_CUBE:
       return 3;
    default:
-      unreachable("Unknown sampler dim");
+      UNREACHABLE("Unknown sampler dim");
    }
 }
 
@@ -3661,7 +3696,7 @@ glsl_replace_vector_type(const glsl_type *t, unsigned components)
    } else if (glsl_type_is_vector_or_scalar(t)) {
       return glsl_vector_type(t->base_type, components);
    } else {
-      unreachable("Unhandled base type glsl_replace_vector_type()");
+      UNREACHABLE("Unhandled base type glsl_replace_vector_type()");
    }
 }
 
@@ -3686,11 +3721,11 @@ glsl_channel_type(const glsl_type *t)
    case GLSL_TYPE_BOOL:
       return glsl_simple_type(t->base_type, 1, 1);
    default:
-      unreachable("Unhandled base type glsl_channel_type()");
+      UNREACHABLE("Unhandled base type glsl_channel_type()");
    }
 }
 
-static void
+void
 glsl_size_align_handle_array_and_structs(const glsl_type *type,
                                          glsl_type_size_align_func size_align,
                                          unsigned *size, unsigned *align)
@@ -3733,6 +3768,9 @@ glsl_get_natural_size_align_bytes(const glsl_type *type,
    case GLSL_TYPE_UINT16:
    case GLSL_TYPE_INT16:
    case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
    case GLSL_TYPE_UINT:
    case GLSL_TYPE_INT:
    case GLSL_TYPE_FLOAT:
@@ -3766,7 +3804,69 @@ glsl_get_natural_size_align_bytes(const glsl_type *type,
    case GLSL_TYPE_SUBROUTINE:
    case GLSL_TYPE_VOID:
    case GLSL_TYPE_ERROR:
-      unreachable("type does not have a natural size");
+      UNREACHABLE("type does not have a natural size");
+   }
+}
+
+/**
+ * Returns a byte size/alignment for a type where each array element or struct
+ * field is aligned to 4 bytes.
+ */
+void
+glsl_get_word_size_align_bytes(const glsl_type *type,
+                               unsigned *size, unsigned *align)
+{
+   switch (type->base_type) {
+   case GLSL_TYPE_BOOL:
+      /* We special-case Booleans to 32 bits to not cause heartburn for
+       * drivers that suddenly get an 8-bit load.
+       */
+      *size = 4 * glsl_get_components(type);
+      *align = 4;
+      break;
+
+   case GLSL_TYPE_UINT8:
+   case GLSL_TYPE_INT8:
+   case GLSL_TYPE_UINT16:
+   case GLSL_TYPE_INT16:
+   case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
+   case GLSL_TYPE_UINT:
+   case GLSL_TYPE_INT:
+   case GLSL_TYPE_FLOAT:
+   case GLSL_TYPE_DOUBLE:
+   case GLSL_TYPE_UINT64:
+   case GLSL_TYPE_INT64: {
+      unsigned N = MAX2(glsl_get_bit_size(type) / 8, 4);
+      *size = N * glsl_get_components(type);
+      *align = N;
+      break;
+   }
+
+   case GLSL_TYPE_ARRAY:
+   case GLSL_TYPE_INTERFACE:
+   case GLSL_TYPE_STRUCT:
+      glsl_size_align_handle_array_and_structs(type,
+                                               glsl_get_word_size_align_bytes,
+                                               size, align);
+      break;
+
+   case GLSL_TYPE_SAMPLER:
+   case GLSL_TYPE_TEXTURE:
+   case GLSL_TYPE_IMAGE:
+      /* Bindless samplers and images. */
+      *size = 8;
+      *align = 8;
+      break;
+
+   case GLSL_TYPE_COOPERATIVE_MATRIX:
+   case GLSL_TYPE_ATOMIC_UINT:
+   case GLSL_TYPE_SUBROUTINE:
+   case GLSL_TYPE_VOID:
+   case GLSL_TYPE_ERROR:
+      UNREACHABLE("type does not have a natural size");
    }
 }
 
@@ -3792,6 +3892,9 @@ glsl_get_vec4_size_align_bytes(const glsl_type *type,
    case GLSL_TYPE_UINT16:
    case GLSL_TYPE_INT16:
    case GLSL_TYPE_FLOAT16:
+   case GLSL_TYPE_BFLOAT16:
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
    case GLSL_TYPE_UINT:
    case GLSL_TYPE_INT:
    case GLSL_TYPE_FLOAT:
@@ -3820,7 +3923,7 @@ glsl_get_vec4_size_align_bytes(const glsl_type *type,
    case GLSL_TYPE_SUBROUTINE:
    case GLSL_TYPE_VOID:
    case GLSL_TYPE_ERROR:
-      unreachable("type does not make sense for glsl_get_vec4_size_align_bytes()");
+      UNREACHABLE("type does not make sense for glsl_get_vec4_size_align_bytes()");
    }
 }
 
@@ -3864,4 +3967,25 @@ unsigned
 glsl_type_get_image_count(const glsl_type *type)
 {
    return glsl_type_count(type, GLSL_TYPE_IMAGE);
+}
+
+enum glsl_base_type
+glsl_apply_signedness_to_base_type(enum glsl_base_type type, bool signedness)
+{
+   switch (type) {
+   case GLSL_TYPE_UINT:
+   case GLSL_TYPE_INT:
+      return signedness ? GLSL_TYPE_INT : GLSL_TYPE_UINT;
+   case GLSL_TYPE_UINT8:
+   case GLSL_TYPE_INT8:
+      return signedness ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8;
+   case GLSL_TYPE_UINT16:
+   case GLSL_TYPE_INT16:
+      return signedness ? GLSL_TYPE_INT16 : GLSL_TYPE_UINT16;
+   case GLSL_TYPE_UINT64:
+   case GLSL_TYPE_INT64:
+      return signedness ? GLSL_TYPE_INT64 : GLSL_TYPE_UINT64;
+   default:
+      return type;
+   }
 }

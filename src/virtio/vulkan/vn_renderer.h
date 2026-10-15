@@ -42,12 +42,7 @@ struct vn_renderer_sync {
 
 struct vn_renderer_info {
    struct {
-      bool has_primary;
-      int primary_major;
-      int primary_minor;
-      bool has_render;
-      int render_major;
-      int render_minor;
+      VkPhysicalDeviceDrmPropertiesEXT props;
    } drm;
 
    struct {
@@ -55,11 +50,14 @@ struct vn_renderer_info {
       uint16_t device_id;
 
       bool has_bus_info;
-      uint16_t domain;
-      uint8_t bus;
-      uint8_t device;
-      uint8_t function;
+      VkPhysicalDevicePCIBusInfoPropertiesEXT props;
    } pci;
+
+   struct {
+      bool has_luid;
+      uint32_t node_mask;
+      uint8_t luid[VK_LUID_SIZE];
+   } id;
 
    bool has_dma_buf_import;
    bool has_external_sync;
@@ -73,11 +71,9 @@ struct vn_renderer_info {
    uint32_t vk_xml_version;
    uint32_t vk_ext_command_serialization_spec_version;
    uint32_t vk_mesa_venus_protocol_spec_version;
-   uint32_t supports_blob_id_0;
+
    /* combined mask for vk_extension_mask1, 2,..., N */
    uint32_t vk_extension_mask[32];
-   uint32_t allow_vk_wait_syncs;
-   uint32_t supports_multiple_timelines;
 };
 
 struct vn_renderer_submit_batch {
@@ -169,8 +165,13 @@ struct vn_renderer_bo_ops {
    int (*export_dma_buf)(struct vn_renderer *renderer,
                          struct vn_renderer_bo *bo);
 
+   int (*export_sync_file)(struct vn_renderer *renderer,
+                           struct vn_renderer_bo *bo);
+
    /* map is not thread-safe */
-   void *(*map)(struct vn_renderer *renderer, struct vn_renderer_bo *bo);
+   void *(*map)(struct vn_renderer *renderer,
+                struct vn_renderer_bo *bo,
+                void *placed_addr);
 
    void (*flush)(struct vn_renderer *renderer,
                  struct vn_renderer_bo *bo,
@@ -228,10 +229,12 @@ struct vn_renderer {
    struct vn_renderer_sync_ops sync_ops;
 };
 
+#ifdef HAVE_LIBDRM
 VkResult
 vn_renderer_create_virtgpu(struct vn_instance *instance,
                            const VkAllocationCallbacks *alloc,
                            struct vn_renderer **renderer);
+#endif
 
 VkResult
 vn_renderer_create_vtest(struct vn_instance *instance,
@@ -243,6 +246,7 @@ vn_renderer_create(struct vn_instance *instance,
                    const VkAllocationCallbacks *alloc,
                    struct vn_renderer **renderer)
 {
+#ifdef HAVE_LIBDRM
    if (VN_DEBUG(VTEST)) {
       VkResult result = vn_renderer_create_vtest(instance, alloc, renderer);
       if (result == VK_SUCCESS)
@@ -250,6 +254,9 @@ vn_renderer_create(struct vn_instance *instance,
    }
 
    return vn_renderer_create_virtgpu(instance, alloc, renderer);
+#else
+   return vn_renderer_create_vtest(instance, alloc, renderer);
+#endif
 }
 
 static inline void
@@ -371,10 +378,19 @@ vn_renderer_bo_export_dma_buf(struct vn_renderer *renderer,
    return renderer->bo_ops.export_dma_buf(renderer, bo);
 }
 
-static inline void *
-vn_renderer_bo_map(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
+static inline int
+vn_renderer_bo_export_sync_file(struct vn_renderer *renderer,
+                                struct vn_renderer_bo *bo)
 {
-   return renderer->bo_ops.map(renderer, bo);
+   return renderer->bo_ops.export_sync_file(renderer, bo);
+}
+
+static inline void *
+vn_renderer_bo_map(struct vn_renderer *renderer,
+                   struct vn_renderer_bo *bo,
+                   void *placed_addr)
+{
+   return renderer->bo_ops.map(renderer, bo, placed_addr);
 }
 
 static inline void

@@ -38,6 +38,8 @@
 #include "pipe/p_defines.h"
 #include "util/u_thread.h"
 #include "util/list.h"
+#include "util/mesa-blake3.h"
+#include "util/vma.h"
 #include "gallivm/lp_bld.h"
 #include "gallivm/lp_bld_misc.h"
 
@@ -62,8 +64,6 @@ struct llvmpipe_screen
    struct lp_cs_tpool *cs_tpool;
    mtx_t cs_mutex;
 
-   bool allow_cl;
-
    mtx_t late_mutex;
    bool late_init_done;
 
@@ -72,20 +72,36 @@ struct llvmpipe_screen
 
    char renderer_string[100];
 
+   unsigned char empty_mesh_payload[16384];
+
    struct disk_cache *disk_shader_cache;
+
+#if defined(HAVE_LIBDRM) && defined(HAVE_LINUX_UDMABUF_H)
+   int udmabuf_fd;
+#endif
+
+#if DETECT_OS_LINUX
+   int fd_mem_alloc;
+   mtx_t mem_mutex;
+   uint64_t mem_file_size;
+   struct util_vma_heap mem_heap;
+#endif
+
+   struct llvmpipe_memory_allocation *dummy_dmabuf;
+   int dummy_sync_fd;
 };
 
 
 void
 lp_disk_cache_find_shader(struct llvmpipe_screen *screen,
                           struct lp_cached_code *cache,
-                          unsigned char ir_sha1_cache_key[20]);
+                          unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN]);
 
 
 void
 lp_disk_cache_insert_shader(struct llvmpipe_screen *screen,
                             struct lp_cached_code *cache,
-                            unsigned char ir_sha1_cache_key[20]);
+                            unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN]);
 
 bool
 llvmpipe_screen_late_init(struct llvmpipe_screen *screen);

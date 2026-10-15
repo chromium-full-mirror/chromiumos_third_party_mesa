@@ -133,7 +133,7 @@ debug_printf(const char *format, ...) _util_printf_format(1,2);
 static inline void
 debug_printf(const char *format, ...)
 {
-#ifdef DEBUG
+#if MESA_DEBUG
    va_list ap;
    va_start(ap, format);
    _debug_vprintf(format, ap);
@@ -161,7 +161,7 @@ debug_printf(const char *format, ...)
    } while (0)
 
 
-#ifdef DEBUG
+#if MESA_DEBUG
 #define debug_vprintf(_format, _ap) _debug_vprintf(_format, _ap)
 #else
 #define debug_vprintf(_format, _ap) ((void)0)
@@ -181,11 +181,11 @@ debug_disable_win32_error_dialogs(void);
 /**
  * Hard-coded breakpoint.
  */
-#ifdef DEBUG
+#if MESA_DEBUG
 #define debug_break() os_break()
-#else /* !DEBUG */
+#else /* !MESA_DEBUG */
 #define debug_break() ((void)0)
-#endif /* !DEBUG */
+#endif /* MESA_DEBUG */
 
 
 void
@@ -195,7 +195,7 @@ debug_get_version_option(const char *name, unsigned *major, unsigned *minor);
 /**
  * Output the current function name.
  */
-#ifdef DEBUG
+#if MESA_DEBUG
 #define debug_checkpoint() \
    _debug_printf("%s\n", __func__)
 #else
@@ -207,7 +207,7 @@ debug_get_version_option(const char *name, unsigned *major, unsigned *minor);
 /**
  * Output the full source code position.
  */
-#ifdef DEBUG
+#if MESA_DEBUG
 #define debug_checkpoint_full() \
    _debug_printf("%s:%u:%s\n", __FILE__, __LINE__, __func__)
 #else
@@ -219,7 +219,7 @@ debug_get_version_option(const char *name, unsigned *major, unsigned *minor);
 /**
  * Output a warning message. Muted on release version.
  */
-#ifdef DEBUG
+#if MESA_DEBUG
 #define debug_warning(__msg) \
    _debug_printf("%s:%u:%s: warning: %s\n", __FILE__, __LINE__, __func__, __msg)
 #else
@@ -231,7 +231,7 @@ debug_get_version_option(const char *name, unsigned *major, unsigned *minor);
 /**
  * Emit a warning message, but only once.
  */
-#ifdef DEBUG
+#if MESA_DEBUG
 #define debug_warn_once(__msg) \
    do { \
       static bool warned = false; \
@@ -250,7 +250,7 @@ debug_get_version_option(const char *name, unsigned *major, unsigned *minor);
 /**
  * Output an error message. Not muted on release version.
  */
-#ifdef DEBUG
+#if MESA_DEBUG
 #define debug_error(__msg) \
    _debug_printf("%s:%u:%s: error: %s\n", __FILE__, __LINE__, __func__, __msg)
 #else
@@ -341,6 +341,11 @@ parse_enable_string(const char *debug,
                     uint64_t default_value,
                     const struct debug_control *control);
 
+void
+dump_debug_control_string(char *output,
+                          size_t max_size,
+                          const struct debug_control *control,
+                          uint64_t flags);
 
 bool
 comma_separated_list_contains(const char *list, const char *s);
@@ -348,7 +353,7 @@ comma_separated_list_contains(const char *list, const char *s);
 /**
  * Get option.
  *
- * It is an alias for getenv on Unix and Windows.
+ * It is an alias for os_get_option.
  *
  */
 const char *
@@ -403,13 +408,6 @@ __normal_user(void)
    return geteuid() == getuid() && getegid() == getgid();
 #endif
 }
-
-#ifndef HAVE_SECURE_GETENV
-static inline char *secure_getenv(const char *name)
-{
-   return getenv(name);
-}
-#endif
 
 #define DEBUG_GET_ONCE_BOOL_OPTION(sufix, name, dfault) \
 static bool \

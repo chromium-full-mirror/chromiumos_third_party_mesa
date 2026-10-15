@@ -1,26 +1,7 @@
 /*
  * Copyright © 2017 Intel Corporation
+ * SPDX-License-Identifier: MIT
  *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
- * and/or sell copies of the Software, and to permit persons to whom the
- * Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included
- * in all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
- * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
- * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
- * DEALINGS IN THE SOFTWARE.
- */
-
-/**
  * @file iris_batch.c
  *
  * Batchbuffer and command submission module.
@@ -47,8 +28,11 @@
 #include "xe/iris_batch.h"
 
 #include "common/intel_aux_map.h"
-#include "common/intel_defines.h"
 #include "intel/common/intel_gem.h"
+#include "intel/compiler/brw/brw_compiler.h"
+#ifdef INTEL_USE_ELK
+#include "intel/compiler/elk/elk_compiler.h"
+#endif
 #include "intel/ds/intel_tracepoints.h"
 #include "util/hash_table.h"
 #include "util/u_debug.h"
@@ -228,14 +212,26 @@ iris_init_batch(struct iris_context *ice,
          batch->other_batches[batch->num_other_batches++] = other_batch;
    }
 
-   if (INTEL_DEBUG(DEBUG_BATCH | DEBUG_BATCH_STATS)) {
+   if (INTEL_DEBUG(DEBUG_BATCH) || INTEL_DEBUG(DEBUG_BATCH_STATS)) {
       const unsigned decode_flags = INTEL_BATCH_DECODE_DEFAULT_FLAGS |
          (INTEL_DEBUG(DEBUG_COLOR) ? INTEL_BATCH_DECODE_IN_COLOR : 0);
 
-      intel_batch_decode_ctx_init(&batch->decoder, &screen->compiler->isa,
-                                  screen->devinfo,
-                                  stderr, decode_flags, NULL,
-                                  decode_get_bo, decode_get_state_size, batch);
+      if (screen->brw) {
+         intel_batch_decode_ctx_init_brw(&batch->decoder, &screen->brw->isa,
+                                         screen->devinfo,
+                                         stderr, decode_flags, NULL,
+                                         decode_get_bo, decode_get_state_size, batch);
+      } else {
+#ifdef INTEL_USE_ELK
+         assert(screen->elk);
+         intel_batch_decode_ctx_init_elk(&batch->decoder, &screen->elk->isa,
+                                         screen->devinfo,
+                                         stderr, decode_flags, NULL,
+                                         decode_get_bo, decode_get_state_size, batch);
+#else
+         UNREACHABLE("no elk support");
+#endif
+      }
       batch->decoder.dynamic_base = IRIS_MEMZONE_DYNAMIC_START;
       batch->decoder.instruction_base = IRIS_MEMZONE_SHADER_START;
       batch->decoder.surface_base = IRIS_MEMZONE_BINDER_START;
@@ -266,7 +262,7 @@ iris_init_batches(struct iris_context *ice)
       iris_xe_init_batches(ice);
       break;
    default:
-      unreachable("missing");
+      UNREACHABLE("missing");
    }
 
    iris_foreach_batch(ice, batch)
@@ -377,7 +373,6 @@ iris_use_pinned_bo(struct iris_batch *batch,
                    struct iris_bo *bo,
                    bool writable, enum iris_domain access)
 {
-   assert(iris_get_backing_bo(bo)->real.kflags & EXEC_OBJECT_PINNED);
    assert(bo != batch->bo);
 
    /* Never mark the workaround BO with EXEC_OBJECT_WRITE.  We don't care
@@ -418,8 +413,8 @@ create_batch(struct iris_batch *batch)
    /* TODO: We probably could suballocate batches... */
    batch->bo = iris_bo_alloc(bufmgr, "command buffer",
                              BATCH_SZ + BATCH_RESERVED, 8,
-                             IRIS_MEMZONE_OTHER, BO_ALLOC_NO_SUBALLOC);
-   iris_get_backing_bo(batch->bo)->real.kflags |= EXEC_OBJECT_CAPTURE;
+                             IRIS_MEMZONE_OTHER,
+                             BO_ALLOC_NO_SUBALLOC | BO_ALLOC_CAPTURE);
    batch->map = iris_bo_map(NULL, batch->bo, MAP_READ | MAP_WRITE);
    batch->map_next = batch->map;
 
@@ -526,7 +521,7 @@ iris_batch_free(const struct iris_context *ice, struct iris_batch *batch)
       iris_xe_destroy_batch(batch);
       break;
    default:
-      unreachable("missing");
+      UNREACHABLE("missing");
    }
 
    iris_destroy_batch_measure(batch->measure);
@@ -536,7 +531,7 @@ iris_batch_free(const struct iris_context *ice, struct iris_batch *batch)
 
    _mesa_hash_table_destroy(batch->bo_aux_modes, NULL);
 
-   if (INTEL_DEBUG(DEBUG_BATCH | DEBUG_BATCH_STATS))
+   if (INTEL_DEBUG(DEBUG_BATCH) || INTEL_DEBUG(DEBUG_BATCH_STATS))
       intel_batch_decode_ctx_finish(&batch->decoder);
 }
 
@@ -619,6 +614,19 @@ add_aux_map_bos_to_batch(struct iris_batch *batch)
 }
 
 static void
+add_pixel_hash_table_bo_to_batch(struct iris_batch *batch)
+{
+
+   if (batch->ice->state.pixel_hashing_tables &&
+       batch->name == IRIS_BATCH_RENDER) {
+      struct iris_bo *bo = iris_resource_bo(
+         batch->ice->state.pixel_hashing_tables);
+      ensure_exec_obj_space(batch, 1);
+      add_bo_to_batch(batch, bo, false);
+   }
+}
+
+static void
 finish_seqno(struct iris_batch *batch)
 {
    struct iris_fine_fence *sq = iris_fine_fence_new(batch);
@@ -637,7 +645,7 @@ iris_finish_batch(struct iris_batch *batch)
 {
    const struct intel_device_info *devinfo = batch->screen->devinfo;
 
-   if (devinfo->ver == 12 && batch->name == IRIS_BATCH_RENDER) {
+   if (devinfo->ver == 12) {
       /* We re-emit constants at the beginning of every batch as a hardware
        * bug workaround, so invalidate indirect state pointers in order to
        * save ourselves the overhead of restoring constants redundantly when
@@ -650,6 +658,7 @@ iris_finish_batch(struct iris_batch *batch)
    }
 
    add_aux_map_bos_to_batch(batch);
+   add_pixel_hash_table_bo_to_batch(batch);
 
    finish_seqno(batch);
 
@@ -689,7 +698,7 @@ replace_kernel_ctx(struct iris_batch *batch)
    case INTEL_KMD_TYPE_XE:
       return iris_xe_replace_batch(batch);
    default:
-      unreachable("missing");
+      UNREACHABLE("missing");
       return false;
    }
 }
@@ -867,6 +876,7 @@ iris_batch_is_banned(struct iris_bufmgr *bufmgr, int ret)
 {
    enum intel_kmd_type kmd_type = iris_bufmgr_get_device_info(bufmgr)->kmd_type;
 
+   assert(ret < 0);
    /* In i915 EIO means our context is banned, while on Xe ECANCELED means
     * our exec queue was banned
     */
@@ -896,7 +906,9 @@ _iris_batch_flush(struct iris_batch *batch, const char *file, int line)
 
    iris_finish_batch(batch);
 
-   if (INTEL_DEBUG(DEBUG_BATCH | DEBUG_SUBMIT | DEBUG_PIPE_CONTROL)) {
+   if (INTEL_DEBUG(DEBUG_BATCH) ||
+       INTEL_DEBUG(DEBUG_SUBMIT) ||
+       INTEL_DEBUG(DEBUG_PIPE_CONTROL)) {
       const char *basefile = strstr(file, "iris/");
       if (basefile)
          file = basefile + 5;
@@ -975,7 +987,7 @@ _iris_batch_flush(struct iris_batch *batch, const char *file, int line)
    }
 
    if (ret < 0) {
-#ifdef DEBUG
+#if MESA_DEBUG
       const bool color = INTEL_DEBUG(DEBUG_COLOR);
       fprintf(stderr, "%siris: Failed to submit batchbuffer: %-80s%s\n",
               color ? "\e[1;41m" : "", strerror(-ret), color ? "\e[0m" : "");

@@ -1,4 +1,4 @@
-/* Copyright 2022 Advanced Micro Devices, Inc.
+/* Copyright 2022-2025 Advanced Micro Devices, Inc.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -38,6 +38,12 @@ bool vpe_find_color_space_from_table(
     return false;
 }
 
+bool vpe_is_subsampled_format(enum vpe_surface_pixel_format format)
+{
+    return (format >= VPE_SURFACE_PIXEL_FORMAT_VIDEO_BEGIN &&
+            format <= VPE_SURFACE_PIXEL_FORMAT_SUBSAMPLE_END);
+}
+
 bool vpe_is_dual_plane_format(enum vpe_surface_pixel_format format)
 {
     switch (format) {
@@ -72,6 +78,18 @@ bool vpe_is_32bit_packed_rgb(enum vpe_surface_pixel_format format)
     default:
         return false;
     }
+}
+
+bool vpe_is_8bit(enum vpe_surface_pixel_format format) {
+    return vpe_is_rgb8(format) ||
+           vpe_is_yuv420_8(format) ||
+    vpe_is_yuv444_8(format);
+}
+
+bool vpe_is_10bit(enum vpe_surface_pixel_format format) {
+    return vpe_is_rgb10(format) ||
+           vpe_is_yuv420_10(format) ||
+    vpe_is_yuv444_10(format);
 }
 
 bool vpe_is_rgb8(enum vpe_surface_pixel_format format)
@@ -138,16 +156,29 @@ bool vpe_is_yuv420_10(enum vpe_surface_pixel_format format)
         return false;
     }
 }
+bool vpe_is_yuv420_16(enum vpe_surface_pixel_format format)
+{
+    switch (format) {
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_420_16bpc_YCrCb:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_420_16bpc_YCbCr:
+        return true;
+    default:
+        return false;
+    }
+}
 
 bool vpe_is_yuv420(enum vpe_surface_pixel_format format)
 {
-    return (vpe_is_yuv420_8(format) || vpe_is_yuv420_10(format));
+    return (vpe_is_yuv420_8(format) || vpe_is_yuv420_10(format) || vpe_is_yuv420_16(format));
 }
 
 bool vpe_is_yuv444_8(enum vpe_surface_pixel_format format)
 {
     switch (format) {
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_AYCrCb8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_YCrCbA8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_ACrYCb8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_CrYCbA8888:
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_AYCbCr8888:
         return true;
     default:
@@ -165,8 +196,31 @@ bool vpe_is_yuv444_10(enum vpe_surface_pixel_format format)
         return false;
     }
 }
+bool vpe_is_yuv444(enum vpe_surface_pixel_format format)
+{
+    return (vpe_is_yuv444_8(format) ||
+            vpe_is_yuv444_10(format));
+}
 
-static uint8_t vpe_get_element_size_in_bytes(enum vpe_surface_pixel_format format, int plane_idx)
+bool vpe_is_yuv8(enum vpe_surface_pixel_format format)
+{
+    return (vpe_is_yuv420_8(format) ||
+            vpe_is_yuv444_8(format));
+}
+
+bool vpe_is_yuv10(enum vpe_surface_pixel_format format)
+{
+    return (vpe_is_yuv420_10(format) ||
+            vpe_is_yuv444_10(format));
+}
+
+bool vpe_is_yuv(enum vpe_surface_pixel_format format)
+{
+    return (vpe_is_yuv420(format) ||
+            vpe_is_yuv444(format));
+}
+
+uint8_t vpe_get_element_size_in_bytes(enum vpe_surface_pixel_format format, int plane_idx)
 {
     switch (format) {
         // nv12/21
@@ -215,6 +269,9 @@ enum color_depth vpe_get_color_depth(enum vpe_surface_pixel_format format)
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_420_YCbCr:
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_420_YCrCb:
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_AYCrCb8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_YCrCbA8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_ACrYCb8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_CrYCbA8888:
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_AYCbCr8888:
         c_depth = COLOR_DEPTH_888;
         break;
@@ -233,6 +290,7 @@ enum color_depth vpe_get_color_depth(enum vpe_surface_pixel_format format)
     case VPE_SURFACE_PIXEL_FORMAT_GRPH_ABGR16161616F:
     case VPE_SURFACE_PIXEL_FORMAT_GRPH_RGBA16161616F:
     case VPE_SURFACE_PIXEL_FORMAT_GRPH_BGRA16161616F:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_420_16bpc_YCrCb:
         c_depth = COLOR_DEPTH_161616;
         break;
     default:
@@ -261,10 +319,12 @@ bool vpe_has_per_pixel_alpha(enum vpe_surface_pixel_format format)
     case VPE_SURFACE_PIXEL_FORMAT_GRPH_ABGR16161616F:
     case VPE_SURFACE_PIXEL_FORMAT_GRPH_RGBA16161616F:
     case VPE_SURFACE_PIXEL_FORMAT_GRPH_BGRA16161616F:
-    case VPE_SURFACE_PIXEL_FORMAT_GRPH_RGBE_ALPHA:
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_ACrYCb2101010:
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_CrYCbA1010102:
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_AYCrCb8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_YCrCbA8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_ACrYCb8888:
+    case VPE_SURFACE_PIXEL_FORMAT_VIDEO_CrYCbA8888:
     case VPE_SURFACE_PIXEL_FORMAT_VIDEO_AYCbCr8888:
         alpha = true;
         break;
@@ -295,7 +355,7 @@ bool vpe_has_per_pixel_alpha(enum vpe_surface_pixel_format format)
 // another function is needed here.
 static bool is_HDR(enum vpe_transfer_function tf)
 {
-    return (tf == VPE_TF_PQ || tf == VPE_TF_G10);
+    return (tf == VPE_TF_PQ || tf == VPE_TF_G10 || tf == VPE_TF_HLG);
 }
 
 enum vpe_status vpe_check_output_support(struct vpe *vpe, const struct vpe_build_param *param)
@@ -303,36 +363,33 @@ enum vpe_status vpe_check_output_support(struct vpe *vpe, const struct vpe_build
     struct vpe_priv               *vpe_priv = container_of(vpe, struct vpe_priv, pub);
     struct vpec                   *vpec;
     struct dpp                    *dpp;
-    struct cdc                    *cdc;
+    struct cdc_be                 *cdc_be;
     const struct vpe_surface_info *surface_info = &param->dst_surface;
-    struct vpe_dcc_surface_param   input;
-    struct vpe_surface_dcc_cap     output;
+    struct vpe_dcc_surface_param   params;
+    struct vpe_surface_dcc_cap     cap;
     bool                           support;
 
-    vpec = &vpe_priv->resource.vpec;
-    dpp  = vpe_priv->resource.dpp[0];
-    cdc  = vpe_priv->resource.cdc[0];
+    vpec   = &vpe_priv->resource.vpec;
+    dpp    = vpe_priv->resource.dpp[0];
+    cdc_be = vpe_priv->resource.cdc_be[0];
 
     // swizzle mode
-    support = vpec->funcs->check_swmode_support(vpec, surface_info->swizzle);
+    support = vpec->funcs->check_output_swmode_support(vpec, surface_info);
     if (!support) {
         vpe_log("output swizzle mode not supported %d\n", surface_info->swizzle);
         return VPE_STATUS_SWIZZLE_NOT_SUPPORTED;
     }
 
     // pitch
-    if ((surface_info->plane_size.surface_pitch *
-            vpe_get_element_size_in_bytes(surface_info->format, 0) %
-            vpe->caps->plane_caps.pitch_alignment) ||
-        ((uint32_t)(surface_info->plane_size.surface_size.x +
-                    (int32_t)surface_info->plane_size.surface_size.width) >
-            surface_info->plane_size.surface_pitch)) {
+    if ((uint32_t)(surface_info->plane_size.surface_size.x +
+                   (int32_t)surface_info->plane_size.surface_size.width) >
+        surface_info->plane_size.surface_pitch) {
         vpe_log("pitch alignment not supported %lu. %lu\n", surface_info->plane_size.surface_pitch,
             vpe->caps->plane_caps.pitch_alignment);
         return VPE_STATUS_PITCH_ALIGNMENT_NOT_SUPPORTED;
     }
 
-    // target rect shouldn't exceed width/height
+    // target rect should not exceed width/height
     if ((param->target_rect.x < surface_info->plane_size.surface_size.x ||
             param->target_rect.x + (int32_t)param->target_rect.width >
                 surface_info->plane_size.surface_size.x +
@@ -356,43 +413,40 @@ enum vpe_status vpe_check_output_support(struct vpe *vpe, const struct vpe_build
     }
 
     if (surface_info->address.type == VPE_PLN_ADDR_TYPE_VIDEO_PROGRESSIVE) {
-        if (((uint32_t)surface_info->plane_size.chroma_pitch *
-                vpe_get_element_size_in_bytes(surface_info->format, 1) %
-                vpe->caps->plane_caps.pitch_alignment) ||
-            ((uint32_t)(surface_info->plane_size.chroma_size.x +
-                        (int32_t)surface_info->plane_size.chroma_size.width) >
-                surface_info->plane_size.chroma_pitch)) {
+        if ((uint32_t)(surface_info->plane_size.chroma_size.x +
+                       (int32_t)surface_info->plane_size.chroma_size.width) >
+            surface_info->plane_size.chroma_pitch) {
             vpe_log("chroma pitch alignment not supported %u. %u\n",
                 surface_info->plane_size.chroma_pitch, vpe->caps->plane_caps.pitch_alignment);
             return VPE_STATUS_PITCH_ALIGNMENT_NOT_SUPPORTED;
         }
     }
 
-    // dcc
+    // output dcc
     if (surface_info->dcc.enable) {
-        input.surface_size.width  = surface_info->plane_size.surface_size.width;
-        input.surface_size.height = surface_info->plane_size.surface_size.height;
-        input.format              = surface_info->format;
-        input.swizzle_mode        = surface_info->swizzle;
-        input.scan                = VPE_SCAN_DIRECTION_HORIZONTAL;
 
-        support = vpec->funcs->get_dcc_compression_cap(vpec, &input, &output);
+        params.surface_size.width  = surface_info->plane_size.surface_size.width;
+        params.surface_size.height = surface_info->plane_size.surface_size.height;
+        params.format              = surface_info->format;
+        params.swizzle_mode        = surface_info->swizzle;
+        params.scan                = VPE_SCAN_PATTERN_0_DEGREE;
+        support = vpe_priv->pub.check_funcs.get_dcc_compression_output_cap(&params, &cap);
         if (!support) {
             vpe_log("output dcc not supported\n");
-            return VPE_STATUS_DCC_NOT_SUPPORTED;
+            return VPE_STATUS_OUTPUT_DCC_NOT_SUPPORTED;
         }
     }
 
     // pixel format
-    support = cdc->funcs->check_output_format(cdc, surface_info->format);
+    support = vpe_priv->pub.check_funcs.check_output_format(surface_info->format);
     if (!support) {
         vpe_log("output pixel format not supported %d\n", (int)surface_info->format);
         return VPE_STATUS_PIXEL_FORMAT_NOT_SUPPORTED;
     }
 
     // color space value
-    support = vpe_priv->resource.check_output_color_space(
-        vpe_priv, surface_info->format, &surface_info->cs);
+    support =
+        vpe_priv->pub.check_funcs.check_output_color_space(surface_info->format, &surface_info->cs);
     if (!support) {
         vpe_log("output color space not supported fmt: %d, "
                 "encoding: %d, cositing: %d, gamma: %d, range: %d, primaries: %d\n",
@@ -410,32 +464,30 @@ enum vpe_status vpe_check_input_support(struct vpe *vpe, const struct vpe_stream
     struct vpe_priv               *vpe_priv = container_of(vpe, struct vpe_priv, pub);
     struct vpec                   *vpec;
     struct dpp                    *dpp;
-    struct cdc                    *cdc;
+    struct cdc_fe                 *cdc_fe;
     const struct vpe_surface_info *surface_info = &stream->surface_info;
-    struct vpe_dcc_surface_param   input;
-    struct vpe_surface_dcc_cap     output;
+    struct vpe_dcc_surface_param   params;
+    struct vpe_surface_dcc_cap     cap;
     bool                           support;
     const PHYSICAL_ADDRESS_LOC    *addrloc;
     bool                           use_adj = vpe_use_csc_adjust(&stream->color_adj);
+    enum vpe_status                status  = VPE_STATUS_OK;
 
-    vpec = &vpe_priv->resource.vpec;
-    dpp  = vpe_priv->resource.dpp[0];
-    cdc  = vpe_priv->resource.cdc[0];
+    vpec   = &vpe_priv->resource.vpec;
+    dpp    = vpe_priv->resource.dpp[0];
+    cdc_fe = vpe_priv->resource.cdc_fe[0];
 
     // swizzle mode
-    support = vpec->funcs->check_swmode_support(vpec, surface_info->swizzle);
+    support = vpec->funcs->check_input_swmode_support(vpec, surface_info);
     if (!support) {
         vpe_log("input swizzle mode not supported %d\n", surface_info->swizzle);
         return VPE_STATUS_SWIZZLE_NOT_SUPPORTED;
     }
 
     // pitch & address
-    if ((surface_info->plane_size.surface_pitch *
-            vpe_get_element_size_in_bytes(surface_info->format, 0) %
-            vpe->caps->plane_caps.pitch_alignment) ||
-        ((uint32_t)(surface_info->plane_size.surface_size.x +
-                    (int32_t)surface_info->plane_size.surface_size.width) >
-            surface_info->plane_size.surface_pitch)) {
+    if ((uint32_t)(surface_info->plane_size.surface_size.x +
+                   (int32_t)surface_info->plane_size.surface_size.width) >
+        surface_info->plane_size.surface_pitch) {
 
         vpe_log("pitch alignment not supported %d. %d\n", surface_info->plane_size.surface_pitch,
             vpe->caps->plane_caps.pitch_alignment);
@@ -451,12 +503,9 @@ enum vpe_status vpe_check_input_support(struct vpe *vpe, const struct vpe_stream
         }
 
         if (vpe_is_dual_plane_format(surface_info->format)) {
-            if ((surface_info->plane_size.chroma_pitch *
-                    vpe_get_element_size_in_bytes(surface_info->format, 1) %
-                    vpe->caps->plane_caps.pitch_alignment) ||
-                ((uint32_t)(surface_info->plane_size.chroma_size.x +
-                            (int32_t)surface_info->plane_size.chroma_size.width) >
-                    surface_info->plane_size.chroma_pitch)) {
+            if ((uint32_t)(surface_info->plane_size.chroma_size.x +
+                           (int32_t)surface_info->plane_size.chroma_size.width) >
+                surface_info->plane_size.chroma_pitch) {
                 vpe_log("chroma pitch alignment not supported %d. %d\n",
                     surface_info->plane_size.chroma_pitch, vpe->caps->plane_caps.pitch_alignment);
                 return VPE_STATUS_PITCH_ALIGNMENT_NOT_SUPPORTED;
@@ -476,39 +525,32 @@ enum vpe_status vpe_check_input_support(struct vpe *vpe, const struct vpe_stream
         }
     }
 
-    // dcc
+    // input dcc
     if (surface_info->dcc.enable) {
 
-        input.surface_size.width  = surface_info->plane_size.surface_size.width;
-        input.surface_size.height = surface_info->plane_size.surface_size.height;
-        input.format              = surface_info->format;
-        input.swizzle_mode        = surface_info->swizzle;
+        params.surface_size.width  = surface_info->plane_size.surface_size.width;
+        params.surface_size.height = surface_info->plane_size.surface_size.height;
+        params.format              = surface_info->format;
+        params.swizzle_mode        = surface_info->swizzle;
 
-        if (stream->rotation == VPE_ROTATION_ANGLE_0 || stream->rotation == VPE_ROTATION_ANGLE_180)
-            input.scan = VPE_SCAN_DIRECTION_HORIZONTAL;
-        else if (stream->rotation == VPE_ROTATION_ANGLE_90 ||
-                 stream->rotation == VPE_ROTATION_ANGLE_270)
-            input.scan = VPE_SCAN_DIRECTION_VERTICAL;
-        else
-            input.scan = VPE_SCAN_DIRECTION_UNKNOWN;
-
-        support = vpec->funcs->get_dcc_compression_cap(vpec, &input, &output);
+        support = vpe_priv->pub.check_funcs.get_dcc_compression_input_cap(&params, &cap);
+        //only support non dual plane formats
         if (!support) {
-            vpe_log("input dcc not supported\n");
-            return VPE_STATUS_DCC_NOT_SUPPORTED;
+            vpe_log("input internal dcc not supported\n");
+            return VPE_STATUS_INPUT_DCC_NOT_SUPPORTED;
         }
     }
 
     // pixel format
-    support = cdc->funcs->check_input_format(cdc, surface_info->format);
+    support = vpe_priv->pub.check_funcs.check_input_format(surface_info->format);
     if (!support) {
         vpe_log("input pixel format not supported %d\n", (int)surface_info->format);
         return VPE_STATUS_PIXEL_FORMAT_NOT_SUPPORTED;
     }
 
     // color space value
-    support = vpe_priv->resource.check_input_color_space(
-        vpe_priv, surface_info->format, &surface_info->cs);
+    support =
+        vpe_priv->pub.check_funcs.check_input_color_space(surface_info->format, &surface_info->cs);
     if (!support) {
         vpe_log("input color space not supported fmt: %d, "
                 "encoding: %d, cositing: %d, gamma: %d, range: %d, primaries: %d\n",
@@ -518,8 +560,6 @@ enum vpe_status vpe_check_input_support(struct vpe *vpe, const struct vpe_stream
         return VPE_STATUS_COLOR_SPACE_VALUE_NOT_SUPPORTED;
     }
 
-    // TODO: Add support
-    // adjustments
     if (surface_info->cs.primaries == VPE_PRIMARIES_BT2020 &&
         surface_info->cs.encoding == VPE_PIXEL_ENCODING_RGB && use_adj) {
         // for BT2020 + RGB input with adjustments, it is expected not working.
@@ -527,36 +567,38 @@ enum vpe_status vpe_check_input_support(struct vpe *vpe, const struct vpe_stream
         return VPE_STATUS_ADJUSTMENT_NOT_SUPPORTED;
     }
 
-    // rotation
-    if ((stream->rotation != VPE_ROTATION_ANGLE_0) && !vpe->caps->rotation_support) {
-        vpe_log("output rotation not supported\n");
-        return VPE_STATUS_ROTATION_NOT_SUPPORTED;
+    // rotation and mirror
+    status = vpe_priv->resource.check_mirror_rotation_support(stream);
+    if (status != VPE_STATUS_OK) {
+        vpe_log("Rotation %d and mirroring is not supported. horizontal "
+                "mirror: %d  vertical mirror: %d  error code: %d \n",
+            (int)stream->rotation, (int)stream->horizontal_mirror, (int)stream->vertical_mirror,
+            (int)status);
+
+        return status;
     }
 
-    // luma keying
-    if (stream->enable_luma_key && !vpe->caps->color_caps.dpp.luma_key) {
-        vpe_log("luma keying not supported\n");
-        return VPE_STATUS_LUMA_KEYING_NOT_SUPPORTED;
+    // keying
+    if (stream->enable_luma_key && stream->color_keyer.enable_color_key) {
+        vpe_log("Invalid Keying configuration. Both Luma and Color Keying Enabled\n");
+        return VPE_STATUS_INVALID_KEYER_CONFIG;
+    } else if (stream->enable_luma_key) {
+        if (!vpe->caps->color_caps.dpp.luma_key) {
+            vpe_log("Luma keying not supported\n");
+            return VPE_STATUS_LUMA_KEYING_NOT_SUPPORTED;
+        } else if (!vpe_is_yuv(surface_info->format)) {
+            vpe_log("Invalid Keying configuration. Luma Key Enabled with RGB Input\n");
+            return VPE_STATUS_INVALID_KEYER_CONFIG;
+        }
+    } else if (stream->color_keyer.enable_color_key) {
+        if (!vpe->caps->color_caps.dpp.color_key) {
+            vpe_log("color keying not supported\n");
+            return VPE_STATUS_COLOR_KEYING_NOT_SUPPORTED;
+        } else if (vpe_is_yuv(surface_info->format)) {
+            vpe_log("Invalid Keying configuration. Color Keying Enabled with YUV Input\n");
+            return VPE_STATUS_INVALID_KEYER_CONFIG;
+        }
     }
-
-    if (stream->horizontal_mirror && !vpe->caps->h_mirror_support) {
-        vpe_log("output horizontal mirroring not supported h:%d\n", (int)stream->horizontal_mirror);
-        return VPE_STATUS_MIRROR_NOT_SUPPORTED;
-    }
-
-    if (stream->vertical_mirror && !vpe->caps->v_mirror_support) {
-        vpe_log("output vertical mirroring not supported v:%d\n", (int)stream->vertical_mirror);
-        return VPE_STATUS_MIRROR_NOT_SUPPORTED;
-    }
-
-    return VPE_STATUS_OK;
-}
-
-enum vpe_status vpe_cache_tone_map_params(
-    struct stream_ctx *stream_ctx, const struct vpe_build_param *param)
-{
-
-    stream_ctx->update_3dlut = stream_ctx->update_3dlut || param->streams->tm_params.update_3dlut;
 
     return VPE_STATUS_OK;
 }
@@ -565,27 +607,61 @@ enum vpe_status vpe_check_tone_map_support(
     struct vpe *vpe, const struct vpe_stream *stream, const struct vpe_build_param *param)
 {
     enum vpe_status status = VPE_STATUS_OK;
+    bool input_is_hdr = is_HDR(stream->surface_info.cs.tf);
+    bool is_3D_lut_enabled = stream->tm_params.enable_3dlut || stream->tm_params.UID;
+    bool is_hlg = stream->tm_params.shaper_tf == VPE_TF_HLG;
+    bool is_in_lum_greater_than_out_lum = stream->hdr_metadata.max_mastering > param->hdr_metadata.max_mastering;
 
-    // If tone map enabled but bad luminance reject.
-    if (stream->tm_params.enable_3dlut &&
-        stream->hdr_metadata.max_mastering <= param->hdr_metadata.max_mastering) {
+    // Check if Tone Mapping parameters are valid
+    if (is_3D_lut_enabled) {
+        if ((stream->tm_params.lut_data == NULL) ||
+            (!input_is_hdr) ||
+            (!is_hlg && !is_in_lum_greater_than_out_lum)) {
+            status = VPE_STATUS_BAD_TONE_MAP_PARAMS;
+        }
+    } else {
+        if (is_hlg ||
+            (input_is_hdr && is_in_lum_greater_than_out_lum)) {
+            status = VPE_STATUS_BAD_TONE_MAP_PARAMS;
+        }
+    }
+
+    if (is_3D_lut_enabled && stream->tm_params.lut_dim != LUT_DIM_9 &&
+        stream->tm_params.lut_dim != LUT_DIM_17) { /* only support 9/17 cube */
         status = VPE_STATUS_BAD_TONE_MAP_PARAMS;
-        goto exit;
     }
-
-    // If tone map enabled but input is not HDR, reject.
-    if (stream->tm_params.enable_3dlut && !is_HDR(stream->surface_info.cs.tf)) {
-        status = VPE_STATUS_BAD_TONE_MAP_PARAMS;
-        goto exit;
-    }
-
-    // If tone map case but enable tm flag is not set or 3dlut pointer is null reject.
-    if (stream->hdr_metadata.max_mastering > param->hdr_metadata.max_mastering &&
-        is_HDR(stream->surface_info.cs.tf) &&
-        (!stream->tm_params.enable_3dlut || stream->tm_params.lut_data == NULL)) {
-        status = VPE_STATUS_BAD_HDR_METADATA;
-    }
-
-exit:
     return status;
 }
+
+enum vpe_status vpe_check_blending_support(
+    struct vpe *vpe, const struct vpe_stream *stream, uint32_t stream_idx)
+{
+    enum vpe_status  result   = VPE_STATUS_OK;
+    struct vpe_priv *vpe_priv = container_of(vpe, struct vpe_priv, pub);
+
+    /* if top-bottom blending is not supported,
+     * the 1st stream still can support blending with background,
+     * however, the 2nd stream and onward can not enable blending.
+     */
+    if (stream_idx && stream->blend_info.blending &&
+        !vpe_priv->pub.caps->color_caps.mpc.top_bottom_blending) {
+        result = VPE_STATUS_ALPHA_BLENDING_NOT_SUPPORTED;
+    }
+    return result;
+}
+
+// Returns the smallest number greater than (or equal to) seg_size divisible by alignment
+uint32_t vpe_align_seg(uint32_t seg_size, uint32_t alignment)
+{
+    VPE_ASSERT(alignment != 0);
+
+    uint32_t aligned_size = seg_size;
+    if (alignment != 0) {
+        uint32_t rem = seg_size % alignment;
+        if (rem != 0) {
+            aligned_size = seg_size + alignment - rem;
+        }
+    }
+    return aligned_size;
+}
+

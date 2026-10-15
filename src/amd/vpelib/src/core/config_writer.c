@@ -23,7 +23,6 @@
  */
 
 #include "vpe_assert.h"
-#include "vpe_command.h"
 #include "config_writer.h"
 #include "reg_helper.h"
 #include "common.h"
@@ -41,6 +40,7 @@ void config_writer_init(struct config_writer *writer, struct vpe_buf *buf)
     writer->callback_ctx = NULL;
     writer->callback     = NULL;
     writer->completed    = false;
+    writer->pipe_idx     = 0;
     writer->status       = VPE_STATUS_OK;
 }
 
@@ -51,13 +51,37 @@ void config_writer_set_callback(
     writer->callback     = callback;
 }
 
+static void config_writer_reset(struct config_writer *writer)
+{
+    uint64_t size = writer->buf->cpu_va - writer->base_cpu_va;
+
+    writer->buf->cpu_va -= size;
+    writer->buf->gpu_va -= size;
+    writer->buf->size += size;
+
+    VPE_ASSERT(writer->buf->cpu_va == writer->base_cpu_va);
+    VPE_ASSERT(writer->buf->gpu_va == writer->base_gpu_va);
+}
+
 static inline void config_writer_new(struct config_writer *writer)
 {
     if (writer->status != VPE_STATUS_OK)
         return;
 
+    uint16_t alignment           = writer->gpu_addr_alignment;
+    uint64_t aligned_gpu_address = (writer->buf->gpu_va + alignment) & ~alignment;
+    uint64_t alignment_offset    = aligned_gpu_address - writer->buf->gpu_va;
+    writer->buf->gpu_va          = aligned_gpu_address;
+    writer->buf->cpu_va          = writer->buf->cpu_va + alignment_offset;
+    if (writer->buf->size < alignment_offset) {
+        writer->status = VPE_STATUS_BUFFER_OVERFLOW;
+        return;
+    }
+
+    writer->buf->size -= alignment_offset;
+
     /* Buffer does not have enough space to write */
-    if (writer->buf->size < (int64_t)sizeof(uint32_t)) {
+    if (writer->buf->size < sizeof(uint32_t)) {
         writer->status = VPE_STATUS_BUFFER_OVERFLOW;
         return;
     }
@@ -65,32 +89,54 @@ static inline void config_writer_new(struct config_writer *writer)
     writer->base_cpu_va = writer->buf->cpu_va;
     writer->base_gpu_va = writer->buf->gpu_va;
 
-    // new header. don't need to fill it yet until completion
+    // new header. do not need to fill it yet until completion
     writer->buf->cpu_va += sizeof(uint32_t);
     writer->buf->gpu_va += sizeof(uint32_t);
     writer->buf->size -= sizeof(uint32_t);
     writer->completed = false;
 }
 
-void config_writer_set_type(struct config_writer *writer, enum config_type type)
+void config_writer_set_type(struct config_writer *writer, enum config_type type, uint32_t pipe_idx)
 {
     VPE_ASSERT(type != CONFIG_TYPE_UNKNOWN);
 
     if (writer->status != VPE_STATUS_OK)
         return;
 
-    if (writer->type != type) {
+    if ((writer->type != type) || (writer->pipe_idx != pipe_idx)) {
         if (writer->type == CONFIG_TYPE_UNKNOWN) {
-            // new header. don't need to fill it yet until completion
+            // new header or only pipe change. do not need to fill it yet until completion
+            writer->pipe_idx = pipe_idx;
             config_writer_new(writer);
         } else {
             // a new config type, close the previous one
             config_writer_complete(writer);
 
+            writer->pipe_idx = pipe_idx;
             config_writer_new(writer);
         }
         writer->type = type;
     }
+}
+
+void config_writer_force_new_with_type(struct config_writer *writer, enum config_type type)
+{
+    VPE_ASSERT(type != CONFIG_TYPE_UNKNOWN);
+
+    if (writer->status != VPE_STATUS_OK)
+        return;
+
+    uint64_t size = writer->buf->cpu_va - writer->base_cpu_va;
+
+    if (writer->type == CONFIG_TYPE_UNKNOWN) {
+        // new header. do not need to fill it yet until completion
+        config_writer_new(writer);
+    } else if (size > 0) {
+        // command not empty, close the previous one
+        config_writer_complete(writer);
+        config_writer_new(writer);
+    }
+    writer->type = type;
 }
 
 void config_writer_fill(struct config_writer *writer, uint32_t value)
@@ -121,7 +167,7 @@ void config_writer_fill(struct config_writer *writer, uint32_t value)
     }
 
     /* Buffer does not have enough space to write */
-    if (writer->buf->size < (int64_t)sizeof(uint32_t)) {
+    if (writer->buf->size < sizeof(uint32_t)) {
         writer->status = VPE_STATUS_BUFFER_OVERFLOW;
         return;
     }
@@ -138,6 +184,7 @@ void config_writer_fill_direct_config_packet_header(
 {
     uint32_t *cmd_space;
     uint64_t  size = writer->buf->cpu_va - writer->base_cpu_va;
+    uint64_t  w_size = sizeof(uint32_t);
 
     VPE_ASSERT(writer->type == CONFIG_TYPE_DIRECT);
 
@@ -155,16 +202,24 @@ void config_writer_fill_direct_config_packet_header(
     }
 
     /* Buffer does not have enough space to write */
-    if (writer->buf->size < (int64_t)sizeof(uint32_t)) {
+    if (writer->buf->size < w_size) {
         writer->status = VPE_STATUS_BUFFER_OVERFLOW;
         return;
     }
 
+#ifdef VPE_REGISTER_PROFILE
+    writer->total_register_count += packet->bits.VPEP_CONFIG_DATA_SIZE + 1;
+    if (packet->bits.VPEP_CONFIG_DATA_SIZE == 0) {
+        writer->nonBurstMode_register_count++;
+    } else {
+        writer->burstMode_register_count += packet->bits.VPEP_CONFIG_DATA_SIZE + 1;
+    }
+#endif
     cmd_space    = (uint32_t *)(uintptr_t)writer->buf->cpu_va;
     *cmd_space++ = packet->u32all;
-    writer->buf->cpu_va += sizeof(uint32_t);
-    writer->buf->gpu_va += sizeof(uint32_t);
-    writer->buf->size -= sizeof(uint32_t);
+    writer->buf->cpu_va += w_size;
+    writer->buf->gpu_va += w_size;
+    writer->buf->size -= w_size;
 }
 
 void config_writer_fill_direct_config_packet(
@@ -172,6 +227,7 @@ void config_writer_fill_direct_config_packet(
 {
     uint32_t *cmd_space;
     uint64_t  size = writer->buf->cpu_va - writer->base_cpu_va;
+    uint64_t  w_size = 2 * sizeof(uint32_t);
 
     VPE_ASSERT(writer->type == CONFIG_TYPE_DIRECT);
     VPE_ASSERT(packet->bits.VPEP_CONFIG_DATA_SIZE == 0);
@@ -188,11 +244,15 @@ void config_writer_fill_direct_config_packet(
         config_writer_new(writer);
     }
 
-    if (writer->buf->size < (int64_t)(2 * sizeof(uint32_t))) {
+    if (writer->buf->size < w_size) {
         writer->status = VPE_STATUS_BUFFER_OVERFLOW;
         return;
     }
 
+#ifdef VPE_REGISTER_PROFILE
+    writer->total_register_count++;
+    writer->nonBurstMode_register_count++;
+#endif
     cmd_space    = (uint32_t *)(uintptr_t)writer->buf->cpu_va;
     *cmd_space++ = packet->u32all; // Write header
     writer->buf->cpu_va += sizeof(uint32_t);
@@ -228,7 +288,15 @@ void config_writer_fill_indirect_destination(struct config_writer *writer,
 void config_writer_complete(struct config_writer *writer)
 {
     uint32_t *cmd_space = (uint32_t *)(uintptr_t)writer->base_cpu_va;
-    uint32_t  size      = (uint32_t)(writer->buf->cpu_va - writer->base_cpu_va);
+    uint64_t  size      = writer->buf->cpu_va - writer->base_cpu_va;
+
+    if (size <= sizeof(uint32_t)) {
+        config_writer_reset(writer);
+        return;
+    } else if (writer->completed == true) {
+        // completed has already been called for this packet
+        return;
+    }
 
     if (writer->status != VPE_STATUS_OK)
         return;
@@ -251,6 +319,7 @@ void config_writer_complete(struct config_writer *writer)
     writer->completed = true;
 
     if (writer->callback) {
-        writer->callback(writer->callback_ctx, writer->base_gpu_va, writer->base_cpu_va, size);
+        writer->callback(
+            writer->callback_ctx, writer->base_gpu_va, writer->base_cpu_va, size, writer->pipe_idx);
     }
 }

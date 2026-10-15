@@ -9,14 +9,19 @@
 #include "vdrm.h"
 
 struct vdrm_device * vdrm_virtgpu_connect(int fd, uint32_t context_type);
+struct vdrm_device * vdrm_vpipe_connect(uint32_t context_type);
 
 struct vdrm_device *
 vdrm_device_connect(int fd, uint32_t context_type)
 {
    struct vdrm_device *vdev;
 
-   // TODO vtest vs virtio..
-   vdev = vdrm_virtgpu_connect(fd, context_type);
+   if (fd >= 0) {
+      vdev = vdrm_virtgpu_connect(fd, context_type);
+   } else {
+      vdev = vdrm_vpipe_connect(context_type);
+   }
+
    if (!vdev)
       return NULL;
 
@@ -108,6 +113,8 @@ vdrm_execbuf(struct vdrm_device *vdev, struct vdrm_execbuf_params *p)
    MESA_TRACE_FUNC();
 
    simple_mtx_lock(&vdev->eb_lock);
+
+   p->req->seqno = ++vdev->next_seqno;
 
    ret = vdev->funcs->flush_locked(vdev, NULL);
    if (ret)

@@ -76,25 +76,33 @@
       }                                                                      \
    } while (false)
 
-static void
+static inline void
 vn_render_pass_count_present_src(const VkRenderPassCreateInfo *create_info,
                                  uint32_t *initial_count,
                                  uint32_t *final_count)
 {
+   if (VN_PRESENT_SRC_INTERNAL_LAYOUT == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+      *initial_count = *final_count = 0;
+      return;
+   }
    COUNT_PRESENT_SRC(create_info->pAttachments, create_info->attachmentCount,
                      initial_count, final_count);
 }
 
-static void
+static inline void
 vn_render_pass_count_present_src2(const VkRenderPassCreateInfo2 *create_info,
                                   uint32_t *initial_count,
                                   uint32_t *final_count)
 {
+   if (VN_PRESENT_SRC_INTERNAL_LAYOUT == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+      *initial_count = *final_count = 0;
+      return;
+   }
    COUNT_PRESENT_SRC(create_info->pAttachments, create_info->attachmentCount,
                      initial_count, final_count);
 }
 
-static void
+static inline void
 vn_render_pass_replace_present_src(struct vn_render_pass *pass,
                                    const VkRenderPassCreateInfo *create_info,
                                    VkAttachmentDescription *out_atts)
@@ -103,7 +111,7 @@ vn_render_pass_replace_present_src(struct vn_render_pass *pass,
                        create_info->attachmentCount, out_atts);
 }
 
-static void
+static inline void
 vn_render_pass_replace_present_src2(struct vn_render_pass *pass,
                                     const VkRenderPassCreateInfo2 *create_info,
                                     VkAttachmentDescription2 *out_atts)
@@ -186,7 +194,7 @@ vn_render_pass_create(struct vn_device *dev,
 
 /* render pass commands */
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_CreateRenderPass(VkDevice device,
                     const VkRenderPassCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator,
@@ -194,7 +202,7 @@ vn_CreateRenderPass(VkDevice device,
 {
    struct vn_device *dev = vn_device_from_handle(device);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    uint32_t acquire_count;
    uint32_t release_count;
@@ -208,29 +216,23 @@ vn_CreateRenderPass(VkDevice device,
 
    INIT_SUBPASSES(pass, pCreateInfo);
 
+   STACK_ARRAY(VkAttachmentDescription, attachments,
+               pCreateInfo->attachmentCount);
+
    VkRenderPassCreateInfo local_pass_info;
    if (pass->present_count) {
-      VkAttachmentDescription *temp_atts =
-         vk_alloc(alloc, sizeof(*temp_atts) * pCreateInfo->attachmentCount,
-                  VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-      if (!temp_atts) {
-         vk_free(alloc, pass);
-         return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      vn_render_pass_replace_present_src(pass, pCreateInfo, temp_atts);
+      vn_render_pass_replace_present_src(pass, pCreateInfo, attachments);
       vn_render_pass_setup_present_src_barriers(pass);
 
       local_pass_info = *pCreateInfo;
-      local_pass_info.pAttachments = temp_atts;
+      local_pass_info.pAttachments = attachments;
       pCreateInfo = &local_pass_info;
    }
 
+   /* Store the viewMask of each subpass for query feedback */
    const struct VkRenderPassMultiviewCreateInfo *multiview_info =
       vk_find_struct_const(pCreateInfo->pNext,
                            RENDER_PASS_MULTIVIEW_CREATE_INFO);
-
-   /* Store the viewMask of each subpass for query feedback */
    if (multiview_info) {
       for (uint32_t i = 0; i < multiview_info->subpassCount; i++)
          pass->subpasses[i].view_mask = multiview_info->pViewMasks[i];
@@ -240,15 +242,14 @@ vn_CreateRenderPass(VkDevice device,
    vn_async_vkCreateRenderPass(dev->primary_ring, device, pCreateInfo, NULL,
                                &pass_handle);
 
-   if (pCreateInfo == &local_pass_info)
-      vk_free(alloc, (void *)local_pass_info.pAttachments);
+   STACK_ARRAY_FINISH(attachments);
 
    *pRenderPass = pass_handle;
 
    return VK_SUCCESS;
 }
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_CreateRenderPass2(VkDevice device,
                      const VkRenderPassCreateInfo2 *pCreateInfo,
                      const VkAllocationCallbacks *pAllocator,
@@ -256,7 +257,7 @@ vn_CreateRenderPass2(VkDevice device,
 {
    struct vn_device *dev = vn_device_from_handle(device);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    uint32_t acquire_count;
    uint32_t release_count;
@@ -270,21 +271,16 @@ vn_CreateRenderPass2(VkDevice device,
 
    INIT_SUBPASSES(pass, pCreateInfo);
 
+   STACK_ARRAY(VkAttachmentDescription2, attachments,
+               pCreateInfo->attachmentCount);
+
    VkRenderPassCreateInfo2 local_pass_info;
    if (pass->present_count) {
-      VkAttachmentDescription2 *temp_atts =
-         vk_alloc(alloc, sizeof(*temp_atts) * pCreateInfo->attachmentCount,
-                  VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-      if (!temp_atts) {
-         vk_free(alloc, pass);
-         return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      vn_render_pass_replace_present_src2(pass, pCreateInfo, temp_atts);
+      vn_render_pass_replace_present_src2(pass, pCreateInfo, attachments);
       vn_render_pass_setup_present_src_barriers(pass);
 
       local_pass_info = *pCreateInfo;
-      local_pass_info.pAttachments = temp_atts;
+      local_pass_info.pAttachments = attachments;
       pCreateInfo = &local_pass_info;
    }
 
@@ -296,15 +292,14 @@ vn_CreateRenderPass2(VkDevice device,
    vn_async_vkCreateRenderPass2(dev->primary_ring, device, pCreateInfo, NULL,
                                 &pass_handle);
 
-   if (pCreateInfo == &local_pass_info)
-      vk_free(alloc, (void *)local_pass_info.pAttachments);
+   STACK_ARRAY_FINISH(attachments);
 
    *pRenderPass = pass_handle;
 
    return VK_SUCCESS;
 }
 
-void
+VKAPI_ATTR void VKAPI_CALL
 vn_DestroyRenderPass(VkDevice device,
                      VkRenderPass renderPass,
                      const VkAllocationCallbacks *pAllocator)
@@ -312,7 +307,7 @@ vn_DestroyRenderPass(VkDevice device,
    struct vn_device *dev = vn_device_from_handle(device);
    struct vn_render_pass *pass = vn_render_pass_from_handle(renderPass);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    if (!pass)
       return;
@@ -323,7 +318,7 @@ vn_DestroyRenderPass(VkDevice device,
    vk_free(alloc, pass);
 }
 
-void
+VKAPI_ATTR void VKAPI_CALL
 vn_GetRenderAreaGranularity(VkDevice device,
                             VkRenderPass renderPass,
                             VkExtent2D *pGranularity)
@@ -339,9 +334,21 @@ vn_GetRenderAreaGranularity(VkDevice device,
    *pGranularity = pass->granularity;
 }
 
+VKAPI_ATTR void VKAPI_CALL
+vn_GetRenderingAreaGranularity(VkDevice device,
+                               const VkRenderingAreaInfo *pRenderingAreaInfo,
+                               VkExtent2D *pGranularity)
+{
+   struct vn_device *dev = vn_device_from_handle(device);
+
+   /* TODO per-device cache */
+   vn_call_vkGetRenderingAreaGranularity(dev->primary_ring, device,
+                                         pRenderingAreaInfo, pGranularity);
+}
+
 /* framebuffer commands */
 
-VkResult
+VKAPI_ATTR VkResult VKAPI_CALL
 vn_CreateFramebuffer(VkDevice device,
                      const VkFramebufferCreateInfo *pCreateInfo,
                      const VkAllocationCallbacks *pAllocator,
@@ -349,7 +356,7 @@ vn_CreateFramebuffer(VkDevice device,
 {
    struct vn_device *dev = vn_device_from_handle(device);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    /* Two render passes differ only in attachment image layouts are considered
     * compatible.  We must not use pCreateInfo->renderPass here.
@@ -379,7 +386,7 @@ vn_CreateFramebuffer(VkDevice device,
    return VK_SUCCESS;
 }
 
-void
+VKAPI_ATTR void VKAPI_CALL
 vn_DestroyFramebuffer(VkDevice device,
                       VkFramebuffer framebuffer,
                       const VkAllocationCallbacks *pAllocator)
@@ -387,7 +394,7 @@ vn_DestroyFramebuffer(VkDevice device,
    struct vn_device *dev = vn_device_from_handle(device);
    struct vn_framebuffer *fb = vn_framebuffer_from_handle(framebuffer);
    const VkAllocationCallbacks *alloc =
-      pAllocator ? pAllocator : &dev->base.base.alloc;
+      pAllocator ? pAllocator : &dev->base.vk.alloc;
 
    if (!fb)
       return;

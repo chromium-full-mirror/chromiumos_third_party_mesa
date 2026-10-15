@@ -24,6 +24,7 @@
 
 #include <sys/mman.h>
 
+#include "common/intel_debug_identifier.h"
 #include "common/intel_gem.h"
 #include "common/i915/intel_gem.h"
 #include "dev/intel_debug.h"
@@ -53,7 +54,7 @@ static uint32_t
 i915_gem_create(struct iris_bufmgr *bufmgr,
                 const struct intel_memory_class_instance **regions,
                 uint16_t regions_count, uint64_t size,
-                enum iris_heap heap, unsigned alloc_flags)
+                enum iris_heap heap, enum bo_alloc_flags alloc_flags)
 {
    const struct intel_device_info *devinfo =
       iris_bufmgr_get_device_info(bufmgr);
@@ -95,6 +96,18 @@ i915_gem_create(struct iris_bufmgr *bufmgr,
    if (iris_bufmgr_vram_size(bufmgr) > 0 &&
        !intel_vram_all_mappable(devinfo) &&
        heap == IRIS_HEAP_DEVICE_LOCAL_PREFERRED)
+      /* For lmem + smem placements, the NEEDS_CPU_ACCESS flag will avoid a
+       * page fault when the CPU tries to access the BO.
+       * Although it's counterintuitive, we cannot set this flag for
+       * IRIS_HEAP_DEVICE_LOCAL_CPU_VISIBLE_SMALL_BAR because i915 does not
+       * accept that flag for lmem only placements.
+       * When lmem only BOs are accessed by the CPU, i915 will fault and
+       * automatically migrate the BO to the lmem portion that is CPU
+       * accessible.
+       * The CPU_VISIBLE heap is still valuable for other reasons however
+       * (e.g., it tells the functions which calculate the iris_mmap_mode
+       * that it can be mapped).
+       */
       create.flags |= I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS;
 
    /* Protected param */
@@ -110,7 +123,8 @@ i915_gem_create(struct iris_bufmgr *bufmgr,
    /* Set PAT param */
    struct drm_i915_gem_create_ext_set_pat set_pat_param = { 0 };
    if (devinfo->has_set_pat_uapi) {
-      set_pat_param.pat_index = iris_heap_to_pat_entry(devinfo, heap)->index;
+      set_pat_param.pat_index = iris_heap_to_pat_entry(devinfo, heap,
+                                                       alloc_flags & BO_ALLOC_SCANOUT)->index;
       intel_i915_gem_add_ext(&create.extensions,
                              I915_GEM_CREATE_EXT_SET_PAT,
                              &set_pat_param.base);
@@ -201,9 +215,15 @@ i915_gem_mmap_offset(struct iris_bufmgr *bufmgr, struct iris_bo *bo)
       return NULL;
    }
 
+   void *map;
+
    /* And map it */
-   void *map = mmap(0, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                    iris_bufmgr_get_fd(bufmgr), mmap_arg.offset);
+   if (iris_bufmgr_get_device_info(bufmgr)->is_virtio)
+      map = intel_virtio_bo_mmap(iris_bufmgr_get_fd(bufmgr),
+                                 bo->gem_handle, bo->size, NULL);
+   else
+      map = mmap(0, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                 iris_bufmgr_get_fd(bufmgr), mmap_arg.offset);
    if (map == MAP_FAILED) {
       DBG("%s:%d: Error mapping buffer %d (%s): %s .\n",
           __FILE__, __LINE__, bo->gem_handle, bo->name, strerror(errno));
@@ -279,7 +299,8 @@ i915_batch_check_for_reset(struct iris_batch *batch)
 static int
 i915_batch_submit(struct iris_batch *batch)
 {
-   struct iris_bufmgr *bufmgr = batch->screen->bufmgr;
+   struct iris_screen *screen = batch->screen;
+   struct iris_bufmgr *bufmgr = screen->bufmgr;
    simple_mtx_t *bo_deps_lock = iris_bufmgr_get_bo_deps_lock(bufmgr);
 
    iris_bo_unmap(batch->bo);
@@ -302,13 +323,18 @@ i915_batch_submit(struct iris_batch *batch)
          if (written)
             validation_list[prev_index].flags |= EXEC_OBJECT_WRITE;
       } else {
+         uint32_t flags = EXEC_OBJECT_SUPPORTS_48B_ADDRESS | EXEC_OBJECT_PINNED;
+         flags |= bo->real.capture ? EXEC_OBJECT_CAPTURE : 0;
+         flags |= bo == screen->workaround_bo ? EXEC_OBJECT_ASYNC : 0;
+         flags |= iris_bo_is_external(bo) ? 0 : EXEC_OBJECT_ASYNC;
+         flags |= written ? EXEC_OBJECT_WRITE : 0;
+
          index_for_handle[bo->gem_handle] = validation_count;
          validation_list[validation_count] =
             (struct drm_i915_gem_exec_object2) {
                .handle = bo->gem_handle,
                .offset = bo->address,
-               .flags  = bo->real.kflags | (written ? EXEC_OBJECT_WRITE : 0) |
-                         (iris_bo_is_external(bo) ? 0 : EXEC_OBJECT_ASYNC),
+               .flags  = flags,
             };
          ++validation_count;
       }
@@ -352,7 +378,7 @@ i915_batch_submit(struct iris_batch *batch)
       .buffer_count = validation_count,
       .batch_start_offset = 0,
       /* This must be QWord aligned. */
-      .batch_len = ALIGN(batch->primary_batch_size, 8),
+      .batch_len = align(batch->primary_batch_size, 8),
       .flags = batch->i915.exec_flags |
                I915_EXEC_NO_RELOC |
                I915_EXEC_BATCH_FIRST |
@@ -367,15 +393,9 @@ i915_batch_submit(struct iris_batch *batch)
          (uintptr_t)util_dynarray_begin(&batch->exec_fences);
    }
 
-   int ret = 0;
-   if (!batch->screen->devinfo->no_hw) {
-      do {
-         ret = intel_ioctl(batch->screen->fd, DRM_IOCTL_I915_GEM_EXECBUFFER2, &execbuf);
-      } while (ret && errno == ENOMEM);
-
-      if (ret)
-    ret = -errno;
-   }
+   int ret = i915_gem_execbuf_ioctl(screen->fd, screen->devinfo, &execbuf);
+   if (ret)
+      ret = -errno;
 
    simple_mtx_unlock(bo_deps_lock);
 
@@ -396,7 +416,7 @@ i915_batch_submit(struct iris_batch *batch)
 }
 
 static bool
-i915_gem_vm_bind(struct iris_bo *bo)
+i915_gem_vm_bind(struct iris_bo *bo, enum bo_alloc_flags flags)
 {
    /*
     * i915 does not support VM_BIND yet. The binding operation happens at

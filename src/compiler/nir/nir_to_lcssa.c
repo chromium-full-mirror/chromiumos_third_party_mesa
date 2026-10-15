@@ -92,7 +92,7 @@ is_use_inside_loop(nir_src *use, nir_loop *loop)
 static bool
 is_defined_before_loop(nir_def *def, nir_loop *loop)
 {
-   nir_instr *instr = def->parent_instr;
+   nir_instr *instr = nir_def_instr(def);
    nir_block *block_before_loop =
       nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
 
@@ -114,10 +114,12 @@ def_is_invariant(nir_def *def, nir_loop *loop)
    if (is_defined_before_loop(def, loop))
       return invariant;
 
-   if (def->parent_instr->pass_flags == undefined)
-      def->parent_instr->pass_flags = instr_is_invariant(def->parent_instr, loop);
+   nir_instr *instr = nir_def_instr(def);
 
-   return def->parent_instr->pass_flags == invariant;
+   if (instr->pass_flags == undefined)
+      instr->pass_flags = instr_is_invariant(instr, loop);
+
+   return instr->pass_flags == invariant;
 }
 
 static bool
@@ -171,12 +173,13 @@ instr_is_invariant(nir_instr *instr, nir_loop *loop)
    case nir_instr_type_undef:
       return invariant;
    case nir_instr_type_call:
+   case nir_instr_type_cmat_call:
       return not_invariant;
    case nir_instr_type_phi:
       return phi_is_invariant(nir_instr_as_phi(instr), loop);
    case nir_instr_type_intrinsic: {
       nir_intrinsic_instr *intrinsic = nir_instr_as_intrinsic(instr);
-      if (!(nir_intrinsic_infos[intrinsic->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER))
+      if (!nir_intrinsic_can_reorder(intrinsic))
          return not_invariant;
    }
       FALLTHROUGH;
@@ -196,8 +199,8 @@ convert_loop_exit_for_ssa(nir_def *def, void *void_state)
    /* Don't create LCSSA-Phis for loop-invariant variables */
    if (state->skip_invariants &&
        (def->bit_size != 1 || state->skip_bool_invariants)) {
-      assert(def->parent_instr->pass_flags != undefined);
-      if (def->parent_instr->pass_flags == invariant)
+      assert(nir_def_instr(def)->pass_flags != undefined);
+      if (nir_def_instr(def)->pass_flags == invariant)
          return true;
    }
 
@@ -223,8 +226,11 @@ convert_loop_exit_for_ssa(nir_def *def, void *void_state)
    if (all_uses_inside_loop)
       return true;
 
-   if (def->parent_instr->type == nir_instr_type_deref) {
-      nir_rematerialize_deref_in_use_blocks(nir_instr_as_deref(def->parent_instr));
+   state->progress = true;
+
+   if (nir_def_is_deref(def)) {
+      ASSERTED bool progress = nir_rematerialize_deref_in_use_blocks(nir_def_as_deref(def));
+      assert(progress);
       return true;
    }
 
@@ -236,7 +242,7 @@ convert_loop_exit_for_ssa(nir_def *def, void *void_state)
    /* Create a phi node with as many sources pointing to the same ssa_def as
     * the block has predecessors.
     */
-   uint32_t num_exits = state->block_after_loop->predecessors->entries;
+   uint32_t num_exits = nir_block_num_preds(state->block_after_loop);
    for (uint32_t i = 0; i < num_exits; i++) {
       nir_phi_instr_add_src(phi, state->exit_blocks[i], def);
    }
@@ -265,7 +271,6 @@ convert_loop_exit_for_ssa(nir_def *def, void *void_state)
       }
    }
 
-   state->progress = true;
    return true;
 }
 
@@ -278,6 +283,28 @@ setup_loop_state(lcssa_state *state, nir_loop *loop)
 
    ralloc_free(state->exit_blocks);
    state->exit_blocks = nir_block_get_predecessors_sorted(state->block_after_loop, state);
+}
+
+static void
+convert_block_to_lcssa(nir_block *block, lcssa_state *state)
+{
+   nir_instr *instr = nir_block_last_instr(block);
+   while (instr) {
+      /* We assume "next" will not be removed. It is used to obtain the next iteration's
+       * pointer if "instr" is removed.
+       */
+      nir_instr *next = nir_instr_next(instr);
+
+      nir_foreach_def(instr, convert_loop_exit_for_ssa, state);
+
+      /* for outer loops, invariant instructions can be variant */
+      if (state->skip_invariants && instr->pass_flags == invariant)
+         instr->pass_flags = undefined;
+
+      nir_instr *if_removed = next ? nir_instr_prev(next) : nir_block_last_instr(block);
+      bool has_instr_been_removed = if_removed != instr;
+      instr = has_instr_been_removed ? if_removed : nir_instr_prev(instr);
+   }
 }
 
 static void
@@ -317,7 +344,7 @@ convert_to_lcssa(nir_cf_node *cf_node, lcssa_state *state)
           * The variance then depends on all (nested) break conditions.
           * We don't consider this, but assume all not_invariant.
           */
-         if (nir_loop_first_block(loop)->predecessors->entries == 1)
+         if (!nir_loop_has_back_edge(loop))
             goto end;
 
          nir_foreach_block_in_cf_node(block, cf_node) {
@@ -328,15 +355,8 @@ convert_to_lcssa(nir_cf_node *cf_node, lcssa_state *state)
          }
       }
 
-      nir_foreach_block_in_cf_node_reverse(block, cf_node) {
-         nir_foreach_instr_reverse_safe(instr, block) {
-            nir_foreach_def(instr, convert_loop_exit_for_ssa, state);
-
-            /* for outer loops, invariant instructions can be variant */
-            if (state->skip_invariants && instr->pass_flags == invariant)
-               instr->pass_flags = undefined;
-         }
-      }
+      nir_foreach_block_in_cf_node_reverse(block, cf_node)
+         convert_block_to_lcssa(block, state);
 
    end:
       /* For outer loops, the LCSSA-phi should be considered not invariant */
@@ -351,7 +371,7 @@ convert_to_lcssa(nir_cf_node *cf_node, lcssa_state *state)
       return;
    }
    default:
-      unreachable("unknown cf node type");
+      UNREACHABLE("unknown cf node type");
    }
 }
 
@@ -369,10 +389,8 @@ nir_convert_loop_to_lcssa(nir_loop *loop)
    state->skip_invariants = false;
    state->skip_bool_invariants = false;
 
-   nir_foreach_block_in_cf_node_reverse(block, &loop->cf_node) {
-      nir_foreach_instr_reverse_safe(instr, block)
-         nir_foreach_def(instr, convert_loop_exit_for_ssa, state);
-   }
+   nir_foreach_block_in_cf_node_reverse(block, &loop->cf_node)
+      convert_block_to_lcssa(block, state);
 
    ralloc_free(state);
 }
@@ -393,13 +411,8 @@ nir_convert_to_lcssa(nir_shader *shader, bool skip_invariants, bool skip_bool_in
       foreach_list_typed(nir_cf_node, node, node, &impl->body)
          convert_to_lcssa(node, state);
 
-      if (state->progress) {
-         progress = true;
-         nir_metadata_preserve(impl, nir_metadata_block_index |
-                                        nir_metadata_dominance);
-      } else {
-         nir_metadata_preserve(impl, nir_metadata_all);
-      }
+      progress |= nir_progress(state->progress, impl,
+                               nir_metadata_control_flow);
    }
 
    ralloc_free(state);

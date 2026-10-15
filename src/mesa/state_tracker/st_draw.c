@@ -43,8 +43,6 @@
 #include "main/macros.h"
 #include "main/varray.h"
 
-#include "compiler/glsl/ir_uniform.h"
-
 #include "vbo/vbo.h"
 
 #include "st_context.h"
@@ -57,13 +55,13 @@
 
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
-#include "util/u_cpu_detect.h"
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
 #include "util/u_prim.h"
 #include "util/u_draw.h"
 #include "util/u_upload_mgr.h"
 #include "util/u_threaded_context.h"
+#include "util/perf/cpu_trace.h"
 #include "draw/draw_context.h"
 #include "cso_cache/cso_context.h"
 
@@ -74,7 +72,7 @@ static_assert(GL_TRIANGLE_STRIP_ADJACENCY == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY,
 static_assert(GL_PATCHES == MESA_PRIM_PATCHES, "enum mismatch");
 
 void
-st_prepare_draw(struct gl_context *ctx, uint64_t state_mask)
+st_prepare_draw(struct gl_context *ctx, const st_state_bitset state_mask)
 {
    struct st_context *st = ctx->st;
 
@@ -88,37 +86,19 @@ st_prepare_draw(struct gl_context *ctx, uint64_t state_mask)
 
    /* Validate state. */
    st_validate_state(st, state_mask);
-
-   /* Pin threads regularly to the same Zen CCX that the main thread is
-    * running on. The main thread can move between CCXs.
-    */
-   if (unlikely(st->pin_thread_counter != ST_L3_PINNING_DISABLED &&
-                /* do it occasionally */
-                ++st->pin_thread_counter % 512 == 0)) {
-      st->pin_thread_counter = 0;
-
-      int cpu = util_get_current_cpu();
-      if (cpu >= 0) {
-         struct pipe_context *pipe = st->pipe;
-         uint16_t L3_cache = util_get_cpu_caps()->cpu_to_L3[cpu];
-
-         if (L3_cache != U_CPU_INVALID_L3) {
-            pipe->set_context_param(pipe,
-                                    PIPE_CONTEXT_PARAM_PIN_THREADS_TO_L3_CACHE,
-                                    L3_cache);
-         }
-      }
-   }
+   st_context_add_work(st);
 }
 
 void
 st_draw_gallium(struct gl_context *ctx,
-                struct pipe_draw_info *info,
+                const struct pipe_draw_info *info,
                 unsigned drawid_offset,
                 const struct pipe_draw_indirect_info *indirect,
                 const struct pipe_draw_start_count_bias *draws,
                 unsigned num_draws)
 {
+   MESA_TRACE_FUNC();
+
    struct st_context *st = st_context(ctx);
 
    cso_draw_vbo(st->cso_context, info, drawid_offset, indirect, draws, num_draws);
@@ -142,11 +122,6 @@ st_draw_gallium_multimode(struct gl_context *ctx,
          info->mode = mode[first];
          cso_draw_vbo(cso, info, 0, NULL, &draws[first], i - first);
          first = i;
-
-         /* We can pass the reference only once. st_buffer_object keeps
-          * the reference alive for later draws.
-          */
-         info->take_index_buffer_ownership = false;
       }
    }
 }
@@ -185,7 +160,8 @@ st_indirect_draw_vbo(struct gl_context *ctx,
       return;
 
    assert(stride);
-   st_prepare_draw(ctx, ST_PIPELINE_RENDER_STATE_MASK);
+   ST_PIPELINE_RENDER_STATE_MASK(mask);
+   st_prepare_draw(ctx, mask);
 
    memset(&indirect, 0, sizeof(indirect));
    util_draw_init_info(&info);
@@ -211,14 +187,7 @@ st_indirect_draw_vbo(struct gl_context *ctx,
       /* indices are always in a real VBO */
       assert(bufobj);
 
-      if (st->pipe->draw_vbo == tc_draw_vbo &&
-          (draw_count == 1 || st->has_multi_draw_indirect)) {
-         /* Fast path for u_threaded_context to eliminate atomics. */
-         info.index.resource = _mesa_get_bufferobj_reference(ctx, bufobj);
-         info.take_index_buffer_ownership = true;
-      } else {
-         info.index.resource = bufobj->buffer;
-      }
+      info.index.resource = bufobj->buffer;
 
       /* No index buffer storage allocated - nothing to do. */
       if (!info.index.resource)
@@ -271,43 +240,6 @@ st_indirect_draw_vbo(struct gl_context *ctx,
       _mesa_flush(ctx);
 }
 
-static void
-st_draw_gallium_vertex_state(struct gl_context *ctx,
-                             struct pipe_vertex_state *state,
-                             struct pipe_draw_vertex_state_info info,
-                             const struct pipe_draw_start_count_bias *draws,
-                             const uint8_t *mode,
-                             unsigned num_draws)
-{
-   struct st_context *st = st_context(ctx);
-
-   st_prepare_draw(ctx, ST_PIPELINE_RENDER_STATE_MASK_NO_VARRAYS);
-
-   struct pipe_context *pipe = st->pipe;
-   uint32_t velem_mask = ctx->VertexProgram._Current->info.inputs_read;
-
-   if (!mode) {
-      pipe->draw_vertex_state(pipe, state, velem_mask, info, draws, num_draws);
-   } else {
-      /* Find consecutive draws where mode doesn't vary. */
-      for (unsigned i = 0, first = 0; i <= num_draws; i++) {
-         if (i == num_draws || mode[i] != mode[first]) {
-            unsigned current_num_draws = i - first;
-
-            /* Increase refcount to be able to use take_vertex_state_ownership
-             * with all draws.
-             */
-            if (i != num_draws && info.take_vertex_state_ownership)
-               p_atomic_inc(&state->reference.count);
-
-            info.mode = mode[first];
-            pipe->draw_vertex_state(pipe, state, velem_mask, info, &draws[first],
-                                    current_num_draws);
-            first = i;
-         }
-      }
-   }
-}
 
 void
 st_init_draw_functions(struct pipe_screen *screen,
@@ -315,11 +247,6 @@ st_init_draw_functions(struct pipe_screen *screen,
 {
    functions->DrawGallium = st_draw_gallium;
    functions->DrawGalliumMultiMode = st_draw_gallium_multimode;
-
-   if (screen->get_param(screen, PIPE_CAP_DRAW_VERTEX_STATE)) {
-      functions->DrawGalliumVertexState = st_draw_gallium_vertex_state;
-      functions->CreateGalliumVertexState = st_create_gallium_vertex_state;
-   }
 }
 
 
@@ -367,10 +294,11 @@ st_draw_quad(struct st_context *st,
 {
    struct pipe_vertex_buffer vb = {0};
    struct st_util_vertex *verts;
+   struct pipe_resource *releasebuf = NULL;
 
    u_upload_alloc(st->pipe->stream_uploader, 0,
                   4 * sizeof(struct st_util_vertex), 4,
-                  &vb.buffer_offset, &vb.buffer.resource, (void **) &verts);
+                  &vb.buffer_offset, &vb.buffer.resource, &releasebuf, (void **) &verts);
    if (!vb.buffer.resource) {
       return false;
    }
@@ -421,8 +349,7 @@ st_draw_quad(struct st_context *st,
 
    u_upload_unmap(st->pipe->stream_uploader);
 
-   cso_set_vertex_buffers(st->cso_context, 1, 0, false, &vb);
-   st->last_num_vbuffers = MAX2(st->last_num_vbuffers, 1);
+   cso_set_vertex_buffers(st->cso_context, 1, &vb);
 
    if (num_instances > 1) {
       cso_draw_arrays_instanced(st->cso_context, MESA_PRIM_TRIANGLE_FAN, 0, 4,
@@ -430,30 +357,34 @@ st_draw_quad(struct st_context *st,
    } else {
       cso_draw_arrays(st->cso_context, MESA_PRIM_TRIANGLE_FAN, 0, 4);
    }
-
-   pipe_resource_reference(&vb.buffer.resource, NULL);
+   pipe_resource_release(st->pipe, releasebuf);
 
    return true;
 }
 
 static void
 st_hw_select_draw_gallium(struct gl_context *ctx,
-                          struct pipe_draw_info *info,
+                          const struct pipe_draw_info *info,
                           unsigned drawid_offset,
                           const struct pipe_draw_indirect_info *indirect,
                           const struct pipe_draw_start_count_bias *draws,
                           unsigned num_draws)
 {
    struct st_context *st = st_context(ctx);
+   struct pipe_resource *releasebuf = NULL;
    enum mesa_prim old_mode = info->mode;
 
-   if (st_draw_hw_select_prepare_common(ctx) &&
-       st_draw_hw_select_prepare_mode(ctx, info)) {
+   if (st_draw_hw_select_prepare_common(ctx, &releasebuf) &&
+       /* Removing "const" is fine because we restore the changed mode
+        * at the end. */
+       st_draw_hw_select_prepare_mode(ctx, ((struct pipe_draw_info*)info))) {
       cso_draw_vbo(st->cso_context, info, drawid_offset, indirect, draws,
                    num_draws);
    }
 
-   info->mode = old_mode;
+   pipe_resource_release(st->pipe, releasebuf);
+
+   ((struct pipe_draw_info*)info)->mode = old_mode;
 }
 
 static void
@@ -464,9 +395,10 @@ st_hw_select_draw_gallium_multimode(struct gl_context *ctx,
                                     unsigned num_draws)
 {
    struct st_context *st = st_context(ctx);
+   struct pipe_resource *releasebuf = NULL;
 
-   if (!st_draw_hw_select_prepare_common(ctx))
-      return;
+   if (!st_draw_hw_select_prepare_common(ctx, &releasebuf))
+      goto out;
 
    unsigned i, first;
    struct cso_context *cso = st->cso_context;
@@ -480,13 +412,11 @@ st_hw_select_draw_gallium_multimode(struct gl_context *ctx,
             cso_draw_vbo(cso, info, 0, NULL, &draws[first], i - first);
 
          first = i;
-
-         /* We can pass the reference only once. st_buffer_object keeps
-          * the reference alive for later draws.
-          */
-         info->take_index_buffer_ownership = false;
       }
    }
+
+out:
+   pipe_resource_release(st->pipe, releasebuf);
 }
 
 void

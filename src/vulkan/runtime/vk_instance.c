@@ -34,6 +34,14 @@
 #include "vk_debug_utils.h"
 #include "vk_physical_device.h"
 
+#if !VK_LITE_RUNTIME_INSTANCE
+#include "compiler/glsl_types.h"
+#endif
+
+#ifndef _WIN32
+#include "dlfcn.h"
+#endif
+
 #define VERSION_IS_1_0(version) \
    (VK_API_VERSION_MAJOR(version) == 1 && VK_API_VERSION_MINOR(version) == 0)
 
@@ -195,11 +203,20 @@ vk_instance_init(struct vk_instance *instance,
       return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
    }
 
-   instance->trace_mode = parse_debug_string(getenv("MESA_VK_TRACE"), trace_options);
-   instance->trace_frame = (uint32_t)debug_get_num_option("MESA_VK_TRACE_FRAME", 0xFFFFFFFF);
-   instance->trace_trigger_file = secure_getenv("MESA_VK_TRACE_TRIGGER");
+   instance->trace_mode = parse_debug_string(os_get_option("MESA_VK_TRACE"), trace_options);
+   instance->trace_per_submit = debug_get_bool_option("MESA_VK_TRACE_PER_SUBMIT", false);
+   if (!instance->trace_per_submit) {
+      instance->trace_frame = (uint32_t)debug_get_num_option("MESA_VK_TRACE_FRAME", 0xFFFFFFFF);
+      instance->trace_trigger_file = os_get_option_secure("MESA_VK_TRACE_TRIGGER");
+   }
 
-   vk_compiler_cache_init();
+#if HAVE_RENDERDOC_INTEGRATION
+   simple_mtx_init(&instance->renderdoc_mtx, mtx_plain);
+#endif
+
+#if !VK_LITE_RUNTIME_INSTANCE
+   glsl_type_singleton_init_or_ref();
+#endif
 
    return VK_SUCCESS;
 }
@@ -219,7 +236,14 @@ vk_instance_finish(struct vk_instance *instance)
 {
    destroy_physical_devices(instance);
 
-   vk_compiler_cache_finish();
+#if !VK_LITE_RUNTIME_INSTANCE
+   glsl_type_singleton_decref();
+#endif
+
+#if HAVE_RENDERDOC_INTEGRATION
+   simple_mtx_destroy(&instance->renderdoc_mtx);
+#endif
+
    if (unlikely(!list_is_empty(&instance->debug_utils.callbacks))) {
       list_for_each_entry_safe(struct vk_debug_utils_messenger, messenger,
                                &instance->debug_utils.callbacks, link) {
@@ -383,14 +407,14 @@ void
 vk_instance_add_driver_trace_modes(struct vk_instance *instance,
                                    const struct debug_control *modes)
 {
-   instance->trace_mode |= parse_debug_string(getenv("MESA_VK_TRACE"), modes);
+   instance->trace_mode |= parse_debug_string(os_get_option("MESA_VK_TRACE"), modes);
 }
 
 static VkResult
 enumerate_drm_physical_devices_locked(struct vk_instance *instance)
 {
-   /* TODO: Check for more devices ? */
-   drmDevicePtr devices[8];
+   /* libdrm returns a maximum of 256 devices (see MAX_DRM_NODES in libdrm) */
+   drmDevicePtr devices[256];
    int max_devices = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
 
    if (max_devices < 1)
@@ -535,16 +559,6 @@ vk_common_EnumeratePhysicalDeviceGroups(VkInstance _instance, uint32_t *pGroupCo
    return vk_outarray_status(&out);
 }
 
-/* For Windows, PUBLIC is default-defined to __declspec(dllexport) to automatically export the
- * public entrypoints from a DLL. However, this declspec needs to match between declaration and
- * definition, and this attribute is not present on the prototypes specified in vk_icd.h. Instead,
- * we'll use a .def file to manually export these entrypoints on Windows.
- */
-#ifdef _WIN32
-#undef PUBLIC
-#define PUBLIC
-#endif
-
 /* With version 4+ of the loader interface the ICD should expose
  * vk_icdGetPhysicalDeviceProcAddr()
  */
@@ -632,4 +646,42 @@ vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion)
    vk_icd_version = MIN2(vk_icd_version, *pSupportedVersion);
    *pSupportedVersion = vk_icd_version;
    return VK_SUCCESS;
+}
+
+void
+vk_instance_start_renderdoc_capture(struct vk_instance *instance)
+{
+#if HAVE_RENDERDOC_INTEGRATION
+   simple_mtx_lock(&instance->renderdoc_mtx);
+
+   if (!instance->renderdoc_api) {
+      void *renderdoc = dlopen("librenderdoc.so", RTLD_NOW | RTLD_NOLOAD);
+      pRENDERDOC_GetAPI get_api = dlsym(renderdoc, "RENDERDOC_GetAPI");
+      get_api(eRENDERDOC_API_Version_1_0_0, (void *)&instance->renderdoc_api);
+
+      instance->renderdoc_api->SetActiveWindow(
+         RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE(vk_instance_to_handle(instance)), NULL);
+   }
+
+   if (!instance->renderdoc_api->IsFrameCapturing())
+      instance->renderdoc_api->StartFrameCapture(NULL, NULL);
+
+   simple_mtx_unlock(&instance->renderdoc_mtx);
+#endif
+}
+
+void
+vk_instance_end_renderdoc_capture(struct vk_instance *instance)
+{
+#if HAVE_RENDERDOC_INTEGRATION
+   if (!instance->renderdoc_api)
+      return;
+
+   simple_mtx_lock(&instance->renderdoc_mtx);
+
+   if (instance->renderdoc_api->IsFrameCapturing())
+      instance->renderdoc_api->EndFrameCapture(NULL, NULL);
+
+   simple_mtx_unlock(&instance->renderdoc_mtx);
+#endif
 }
