@@ -71,6 +71,7 @@
 		dri_get_drm_device_info;
 		dri3*;
 		loader_dri3*;
+		@dri_minigbm_get_interface@
 		dri_create_drawable;
 		@nouveau_drm_screen_create@
 		@radeon_drm_winsys_create@

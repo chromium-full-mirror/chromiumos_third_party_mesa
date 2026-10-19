@@ -80,6 +80,9 @@ endif
 
 if with_dri
   install_headers('GL/internal/dri_interface.h', subdir : 'GL/internal')
+  if with_dri2 and with_gallium_radeonsi
+    install_headers('GL/internal/dri_minigbm_interface.h', subdir : 'GL/internal')
+  endif
 endif
 
 opencl_headers = files(

@@ -32,11 +32,21 @@ if with_dri
   files_libdri += files('drisw.c')
 endif
 
+libdri_c_args = []
 if with_dri2
   files_libdri += files('dri2.c')
+  if with_gallium_radeonsi
+    files_libdri += files('dri_minigbm_interface.c')
+    _ver = meson.project_version().split('-')[0].split('.')
+    libdri_c_args += [
+      '-DMESA_VERSION_MAJOR=@0@u'.format(_ver[0].to_int()),
+      '-DMESA_VERSION_MINOR=@0@u'.format(_ver[1].to_int()),
+      '-DMESA_VERSION_PATCH=@0@u'.format(
+        _ver.length() > 2 ? _ver[2].to_int() : 0),
+    ]
+  endif
 endif
 
-libdri_c_args = []
 if with_gallium_zink and not with_platform_android
   if with_glvnd
     libdri_c_args += '-DKOPPER_LIB_NAMES="libEGL_@0@ and libGLX_@0@"'.format(glvnd_vendor_name)
