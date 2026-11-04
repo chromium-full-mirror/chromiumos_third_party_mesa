@@ -16,6 +16,7 @@
 #include "dev/intel_debug.h"
 #include "dev/intel_wa.h"
 
+#include <algorithm>
 #include <memory>
 
 static brw_fb_write_inst *
