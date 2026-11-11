@@ -4,6 +4,7 @@ mesa (26.3.0-1) UNRELEASED; urgency=medium
   * patches: Drop upstreamed patch.
   * patches: Drop hurd patches; not sent upstream after several years,
     and FTBFS anyway due to missing libdrm.
+  * rules: Drop anti-lag vulkan layer, removed upstream.
 
  -- Timo Aaltonen <tjaalton@debian.org>  Wed, 11 Nov 2026 16:30:50 +0200
 
