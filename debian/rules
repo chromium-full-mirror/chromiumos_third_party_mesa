@@ -285,7 +285,7 @@ override_dh_install:
 	install -m755 -d debian/mesa-vulkan-drivers/usr/share/drirc.d/
 	for file in $(VULKAN_DEFAULTS); \
 	do \
-		mv debian/tmp/usr/share/drirc.d/00-$${file}-defaults.conf \
+		mv debian/tmp/usr/share/drirc.d/*-$${file}-*.conf \
 		  debian/mesa-vulkan-drivers/usr/share/drirc.d/; \
 	done
 
