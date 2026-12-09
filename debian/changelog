@@ -11,6 +11,32 @@ mesa (26.3.1-1) experimental; urgency=medium
 
  -- Timo Aaltonen <tjaalton@debian.org>  Mon, 23 Nov 2026 16:33:11 +0200
 
+mesa (26.2.8-2) unstable; urgency=medium
+
+  * rules: Re-enable gles1, toolkits are still not ready to fully drop it.
+    (Closes: #1156106)
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 02 Dec 2026 14:22:12 +0200
+
+mesa (26.2.8-1) unstable; urgency=medium
+
+  * New upstream release.
+  * patches: Drop upstreamed patch.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Sun, 29 Nov 2026 13:34:44 +0200
+
+mesa (26.2.7-1) unstable; urgency=medium
+
+  * New upstream release.
+  * debian/patches/meson-check-TLSDESC-support-with-a-shared-library.patch:
+    - Add patch to ensure platforms without TLSDESC don't try to use it.
+      Closes: #1153522.
+  * debian/patches/src_glx_dri_common.h.diff: refreshed.
+  * d/p/do-not-use-D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1.patch:
+    - Fix FTBFS on the d3d12 gallium driver. Closes: #1154462.
+
+ -- Emilio Pozuelo Monfort <pochu@debian.org>  Mon, 23 Nov 2026 18:36:51 +0100
+
 mesa (26.2.6-1) unstable; urgency=medium
 
   * New upstream release.
