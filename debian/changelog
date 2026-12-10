@@ -1,3 +1,9 @@
+mesa (26.3.2-2) UNRELEASED; urgency=medium
+
+  * patches: Restore patch checking TLSDESC support.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 10 Dec 2026 08:52:22 +0200
+
 mesa (26.3.2-1) unstable; urgency=medium
 
   * New upstream release.
