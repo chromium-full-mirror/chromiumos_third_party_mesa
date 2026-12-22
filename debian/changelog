@@ -1,6 +1,7 @@
 mesa (26.3.3-1) UNRELEASED; urgency=medium
 
   * New upstream release.
+  * patches: Drop upstreamed patch.
 
  -- Timo Aaltonen <tjaalton@debian.org>  Tue, 22 Dec 2026 20:56:00 +0200
 
