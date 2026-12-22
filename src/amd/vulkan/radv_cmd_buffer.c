@@ -6331,15 +6331,18 @@ radv_emit_occlusion_query_state(struct radv_cmd_buffer *cmd_buffer)
    const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
    const bool enable_occlusion_queries =
       cmd_buffer->state.active_occlusion_queries || cmd_buffer->state.inherited_occlusion_queries;
-   uint32_t db_count_control;
+   uint32_t db_count_control, pa_sc_hisz_render_override;
 
    if (!enable_occlusion_queries) {
       db_count_control = S_028004_ZPASS_INCREMENT_DISABLE(gfx_level < GFX11);
+      pa_sc_hisz_render_override = S_028BC0_DISABLE_TILE_RATE_TILES(0);
    } else {
+      const bool precise_occlusion_queries =
+         cmd_buffer->state.perfect_occlusion_queries_enabled ||
+         (cmd_buffer->state.inherited_query_control_flags & VK_QUERY_CONTROL_PRECISE_BIT);
       const bool disable_conservative_zpass_counts =
-         gfx_level >= GFX11 ||
-         (gfx_level >= GFX10 && (cmd_buffer->state.perfect_occlusion_queries_enabled ||
-                                 cmd_buffer->state.inherited_query_control_flags & VK_QUERY_CONTROL_PRECISE_BIT));
+         gfx_level >= GFX11 || (gfx_level >= GFX10 && precise_occlusion_queries);
+      const uint32_t rasterization_samples = cmd_buffer->state.num_rast_samples;
 
       if (gfx_level >= GFX7) {
          /* Always enable PERFECT_ZPASS_COUNTS due to issues with partially
@@ -6352,8 +6355,14 @@ radv_emit_occlusion_query_state(struct radv_cmd_buffer *cmd_buffer)
          db_count_control = S_028004_PERFECT_ZPASS_COUNTS(1);
       }
 
-      if (gfx_level < GFX12) {
-         const uint32_t rasterization_samples = cmd_buffer->state.num_rast_samples;
+      if (gfx_level >= GFX12) {
+         /* GFX12 seems to have a bug with precise occlusion queries, HiZ and MSAA because it
+          * undercounts.
+          */
+         const bool disable_tile_rate_tiles = pdev->use_hiz && precise_occlusion_queries && rasterization_samples > 1;
+
+         pa_sc_hisz_render_override = S_028BC0_DISABLE_TILE_RATE_TILES(disable_tile_rate_tiles);
+      } else {
          const uint32_t sample_rate = util_logbase2(rasterization_samples);
 
          db_count_control |= S_028004_SAMPLE_RATE(sample_rate);
@@ -6364,6 +6373,8 @@ radv_emit_occlusion_query_state(struct radv_cmd_buffer *cmd_buffer)
 
    if (pdev->info.gfx_level >= GFX12) {
       radeon_opt_set_context_reg(R_028060_DB_COUNT_CONTROL, AC_TRACKED_DB_COUNT_CONTROL, db_count_control);
+      radeon_opt_set_context_reg(R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE, AC_TRACKED_PA_SC_HISZ_RENDER_OVERRIDE,
+                                 pa_sc_hisz_render_override);
    } else {
       radeon_opt_set_context_reg(R_028004_DB_COUNT_CONTROL, AC_TRACKED_DB_COUNT_CONTROL, db_count_control);
    }
@@ -6720,7 +6731,8 @@ static bool
 radv_is_dual_src_enabled(const struct radv_dynamic_state *dynamic_state)
 {
    /* Dual-source blending must be ignored if blending isn't enabled for MRT0. */
-   return dynamic_state->blend_eq.mrt0_is_dual_src && !!(dynamic_state->color_blend_enable & 1u);
+   return !dynamic_state->vk.cb.logic_op_enable && dynamic_state->blend_eq.mrt0_is_dual_src &&
+          !!(dynamic_state->color_blend_enable & 1u);
 }
 
 static struct radv_shader_part *
@@ -8385,9 +8397,12 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
          radv_rmv_log_command_buffer_bo_create(device, cmd_buffer->eop_fence_bo_tmz, 0, 8, 0);
       }
 
-      radv_emit_clear_data(cmd_buffer,
-                           cmd_buffer->qf == RADV_QUEUE_COMPUTE ? V_371_MICRO_ENGINE : V_371_PREFETCH_PARSER,
-                           cmd_buffer->eop_fence_va, 8);
+      /* Clear the EOP fence in ME, not PFP. When the same cmdbuf is executed simultaneously while a
+       * previous execution is still in flight, PFP can run ahead and reset the fence to 0 while ME
+       * is still waiting for the expected value in the previous execution. Clearing in ME avoids
+       * this sync hazard and GPU hangs.
+       */
+      radv_emit_clear_data(cmd_buffer, V_371_MICRO_ENGINE, cmd_buffer->eop_fence_va, 8);
 
       /* See ac_emit_cp_release_mem for when eop_bug_va is needed. */
       if (pdev->info.gfx_level >= GFX7 && pdev->info.gfx_level <= GFX9 && cmd_buffer->qf == RADV_QUEUE_GENERAL) {
@@ -8507,18 +8522,17 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
                radv_CmdSetRenderingInputAttachmentIndices(commandBuffer, ria_info);
             }
          }
-
-         cmd_buffer->state.inherited_pipeline_statistics = pBeginInfo->pInheritanceInfo->pipelineStatistics;
-
-         if (cmd_buffer->state.inherited_pipeline_statistics &
-             VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)
-            cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
-
-         cmd_buffer->state.inherited_occlusion_queries = pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
-         cmd_buffer->state.inherited_query_control_flags = pBeginInfo->pInheritanceInfo->queryFlags;
-         if (cmd_buffer->state.inherited_occlusion_queries)
-            cmd_buffer->state.dirty |= RADV_CMD_DIRTY_OCCLUSION_QUERY;
       }
+
+      cmd_buffer->state.inherited_pipeline_statistics = pBeginInfo->pInheritanceInfo->pipelineStatistics;
+
+      if (cmd_buffer->state.inherited_pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
+
+      cmd_buffer->state.inherited_occlusion_queries = pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
+      cmd_buffer->state.inherited_query_control_flags = pBeginInfo->pInheritanceInfo->queryFlags;
+      if (cmd_buffer->state.inherited_occlusion_queries)
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_OCCLUSION_QUERY;
    }
 
    if (radv_device_fault_detection_enabled(device))
@@ -9187,7 +9201,8 @@ radv_bind_fragment_output_state(struct radv_cmd_buffer *cmd_buffer, const struct
    const bool rbplus_depth_only_enabled =
       radv_can_enable_rbplus_depth_only(cmd_buffer, ps, col_format, custom_blend_mode);
 
-   if ((radv_needs_null_export_workaround(device, ps, custom_blend_mode) && !col_format) || rbplus_depth_only_enabled)
+   if ((radv_needs_null_export_workaround(device, ps, ps_epilog, custom_blend_mode) && !col_format) ||
+       rbplus_depth_only_enabled)
       col_format = V_028714_SPI_SHADER_32_R;
 
    if (cmd_buffer->state.spi_shader_col_format != col_format) {
@@ -9510,6 +9525,10 @@ radv_bind_ps_epilog(struct radv_cmd_buffer *cmd_buffer)
    if (cmd_buffer->state.ps_epilog == ps_epilog)
       return;
 
+   const struct radv_shader_part *previous_epilog = cmd_buffer->state.ps_epilog;
+   const uint32_t previous_epilog_db_shader_control =
+       previous_epilog ? previous_epilog->db_shader_control : 0;
+
    cmd_buffer->state.ps_epilog = ps_epilog;
 
    cmd_buffer->queue_state.shader_upload_seq = MAX2(cmd_buffer->queue_state.shader_upload_seq, ps_epilog->upload_seq);
@@ -9518,14 +9537,10 @@ radv_bind_ps_epilog(struct radv_cmd_buffer *cmd_buffer)
 
    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_PS_EPILOG_STATE;
 
-   /* The PS epilog might eliminate these outputs depending on dynamic states. Even if mrtz is fully eliminated,
-    * we still need to update DB_SHADER_CONTROL to disable those outputs.
-    *
-    * These flags only indicate that the PS epilog is responsible for handling mrtz. The flags don't mean that
-    * mrtz is present.
+   /* The PS epilog might eliminate these outputs depending on dynamic states. Even if mrtz is fully
+    * eliminated, we still need to update DB_SHADER_CONTROL to disable those outputs.
     */
-   if (ps_epilog->key.ps.has_depth_output || ps_epilog->key.ps.has_stencil_output ||
-       ps_epilog->key.ps.has_sample_mask_output || ps_epilog->key.ps.alpha_to_coverage_via_mrtz)
+   if (previous_epilog_db_shader_control != ps_epilog->db_shader_control)
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY_DB_SHADER_CONTROL;
 }
 
@@ -13006,20 +13021,10 @@ radv_get_ngg_state_num_verts_per_prim(struct radv_cmd_buffer *cmd_buffer)
 static uint32_t
 radv_get_ngg_state_provoking_vtx(struct radv_cmd_buffer *cmd_buffer)
 {
-   const struct radv_shader *last_vgt_shader = cmd_buffer->state.last_vgt_shader;
    const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
-   const unsigned stage = last_vgt_shader->info.stage;
-   unsigned provoking_vtx = 0;
 
-   if (d->vk.rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT) {
-      if (stage == MESA_SHADER_VERTEX) {
-         provoking_vtx = cmd_buffer->state.vgt_outprim_type;
-      } else if (stage == MESA_SHADER_GEOMETRY) {
-         provoking_vtx = last_vgt_shader->info.gs.vertices_in - 1;
-      }
-   }
-
-   return provoking_vtx;
+   return d->vk.rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? cmd_buffer->state.vgt_outprim_type
+                                                                                : 0;
 }
 
 static uint32_t
@@ -13781,7 +13786,8 @@ radv_emit_cb_render_state(struct radv_cmd_buffer *cmd_buffer)
          continue;
       }
 
-      if (!((d->color_blend_enable >> i) & 0x1u)) {
+      /* Blending of all attachments is treated as disabled if logic op is enabled. */
+      if (d->vk.cb.logic_op_enable || !((d->color_blend_enable >> i) & 0x1u)) {
          sx_mrt_blend_opt[i] |= S_028760_COLOR_COMB_FCN(V_028760_OPT_COMB_BLEND_DISABLED) |
                                 S_028760_ALPHA_COMB_FCN(V_028760_OPT_COMB_BLEND_DISABLED);
          continue;
@@ -14213,7 +14219,8 @@ radv_validate_dynamic_states(struct radv_cmd_buffer *cmd_buffer, uint64_t dynami
 
    if (dynamic_states &
        (RADV_DYNAMIC_COLOR_WRITE_MASK | RADV_DYNAMIC_COLOR_BLEND_ENABLE | RADV_DYNAMIC_ALPHA_TO_COVERAGE_ENABLE |
-        RADV_DYNAMIC_COLOR_BLEND_EQUATION | RADV_DYNAMIC_ALPHA_TO_ONE_ENABLE | RADV_DYNAMIC_COLOR_ATTACHMENT_MAP))
+        RADV_DYNAMIC_COLOR_BLEND_EQUATION | RADV_DYNAMIC_ALPHA_TO_ONE_ENABLE | RADV_DYNAMIC_COLOR_ATTACHMENT_MAP |
+        RADV_DYNAMIC_LOGIC_OP_ENABLE))
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY_PS_EPILOG_SHADER;
 }
 
@@ -14290,21 +14297,21 @@ radv_emit_all_graphics_states(struct radv_cmd_buffer *cmd_buffer, bool indexed_d
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_BINNING_STATE | RADV_CMD_DIRTY_RAST_SAMPLES_STATE |
                                     RADV_CMD_DIRTY_PS_STATE | RADV_CMD_DIRTY_DB_SHADER_CONTROL |
                                     RADV_CMD_DIRTY_MSAA_STATE | RADV_CMD_DIRTY_NGGC_SETTINGS;
-         if (pdev->info.gfx_level < GFX12)
-            cmd_buffer->state.dirty |= RADV_CMD_DIRTY_OCCLUSION_QUERY;
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_OCCLUSION_QUERY;
       }
    }
 
    if (dynamic_states)
       radv_validate_dynamic_states(cmd_buffer, dynamic_states);
 
-   if (pdev->gfx12_hiz_wa == RADV_GFX12_HIZ_WA_FULL_REZ && (cmd_buffer->state.dirty & RADV_CMD_DIRTY_DB_SHADER_CONTROL))
-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_GFX12_HIZ_WA_STATE;
-
    if (cmd_buffer->state.dirty & RADV_CMD_DIRTY_PS_EPILOG_SHADER) {
       radv_bind_ps_epilog(cmd_buffer);
       cmd_buffer->state.dirty &= ~RADV_CMD_DIRTY_PS_EPILOG_SHADER;
    }
+
+   if (pdev->gfx12_hiz_wa == RADV_GFX12_HIZ_WA_FULL_REZ &&
+       (cmd_buffer->state.dirty & RADV_CMD_DIRTY_DB_SHADER_CONTROL))
+      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_GFX12_HIZ_WA_STATE;
 
    /* Determine whether GFX9 late scissor workaround should be applied based on:
     * 1. radv_need_late_scissor_emission
@@ -14593,6 +14600,11 @@ radv_bind_graphics_shaders(struct radv_cmd_buffer *cmd_buffer)
    if (pdev->info.gfx_level <= GFX9) {
       cmd_buffer->state.ia_multi_vgt_param = radv_compute_ia_multi_vgt_param(device, cmd_buffer->state.shaders);
    }
+
+   /* Set the default depth clip enable mode when the feature isn't enabled. */
+   if (!device->vk.enabled_features.depthClipEnable &&
+       cmd_buffer->state.dynamic.vk.rs.depth_clip_enable != VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP)
+      radv_cmd_set_depth_clip_enable(cmd_buffer, VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP);
 }
 
 /* MUST inline this function to avoid massive perf loss in drawoverhead */

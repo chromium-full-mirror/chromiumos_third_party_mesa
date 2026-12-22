@@ -382,6 +382,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_physical_device_drm = !is_kgsl(device->instance),
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_robustness = true,
 #ifdef TU_USE_WSI_PLATFORM
       .EXT_present_timing = device->info->props.has_persistent_counter,
 #endif
@@ -442,7 +443,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .QCOM_rotated_copy_commands = true,
       .VALVE_buffer_device_address_allocation_alignment =
          device->has_iova_align,
-      .VALVE_fragment_density_map_layered = true,
+      .VALVE_fragment_density_map_layered = device->info->props.has_hw_multiview,
       .VALVE_mutable_descriptor_type = true,
    } };
 }
@@ -578,7 +579,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->vulkanMemoryModel                   = true;
    features->vulkanMemoryModelDeviceScope        = true;
    features->vulkanMemoryModelAvailabilityVisibilityChains = true;
-   features->shaderOutputViewportIndex           = true;
+   features->shaderOutputViewportIndex           = pdevice->info->props.has_hw_multiview;
    features->shaderOutputLayer                   = true;
    features->subgroupBroadcastDynamicId          = true;
 
@@ -944,7 +945,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->textureBlockMatch = pdevice->vk.supported_extensions.QCOM_image_processing;
 
    /* VK_VALVE_fragment_density_map_layered */
-   features->fragmentDensityMapLayered = true;
+   features->fragmentDensityMapLayered = pdevice->info->props.has_hw_multiview;
 
    /* VK_EXT_dynamic_rendering_unused_attachments */
    features->dynamicRenderingUnusedAttachments = true;
@@ -1645,7 +1646,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
    };
 
    /* VK_VALVE_fragment_density_map_layered */
-   props->maxFragmentDensityMapLayers = MAX_VIEWS;
+   props->maxFragmentDensityMapLayers =
+      pdevice->info->props.has_hw_multiview ? MAX_VIEWS : 1;
 
    /* VK_QCOM_image_processing */
    props->maxWeightFilterPhases = 1024;
@@ -2926,6 +2928,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
+   device->vm_bind_fence_fd = -1;
 
    result = tu_drm_device_init(device);
    if (result != VK_SUCCESS) {
@@ -2958,8 +2961,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    u_rwlock_init(&device->dma_bo_lock);
    u_rwlock_init(&device->vm_bind_fence_lock);
-   pthread_mutex_init(&device->submit_mutex, NULL);
-   device->vm_bind_fence_fd = -1;
+   mtx_init(&device->submit_mutex, mtx_plain);
 
    if (physical_device->has_set_iova) {
       mtx_init(&device->vma_mutex, mtx_plain);
@@ -3431,9 +3433,6 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    tu_bo_suballocator_finish(&device->vis_stream_suballocator);
 
    tu_bo_finish(device, device->global_bo);
-
-   if (device->vm_bind_fence_fd != -1)
-      close(device->vm_bind_fence_fd);
 
    if (device->vis_stream_bo)
       tu_bo_finish(device, device->vis_stream_bo);
@@ -4311,7 +4310,7 @@ tu_CreateFramebuffer(VkDevice _device,
                struct fdl_lrz_fdm_extra_size extra_size =
                   TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
                      device->physical_device->info, image_info->width,
-                     image_info->height, pass->attachments[0].samples,
+                     image_info->height, pass->attachments[i].samples,
                      image_info->layerCount);
                framebuffer->max_tile_w_constraint = extra_size.extra_width;
                framebuffer->max_tile_h_constraint = extra_size.extra_height;

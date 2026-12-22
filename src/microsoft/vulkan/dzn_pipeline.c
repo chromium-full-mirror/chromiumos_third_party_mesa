@@ -1783,6 +1783,7 @@ dzn_pipeline_init(struct dzn_pipeline *pipeline,
    pipeline->root.sets_param_count = layout->root.sets_param_count;
    pipeline->root.sysval_cbv_param_idx = layout->root.sysval_cbv_param_idx;
    pipeline->root.push_constant_cbv_param_idx = layout->root.push_constant_cbv_param_idx;
+   pipeline->root.push_constant_size = layout->root.push_constant_size;
    pipeline->root.dynamic_buffer_bindless_param_idx = layout->root.dynamic_buffer_bindless_param_idx;
    STATIC_ASSERT(sizeof(pipeline->root.type) == sizeof(layout->root.type));
    memcpy(pipeline->root.type, layout->root.type, sizeof(pipeline->root.type));
@@ -1952,13 +1953,16 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
             pipeline->zsa.depth_bounds.dynamic = true;
             break;
          case VK_DYNAMIC_STATE_DEPTH_BIAS:
-            pipeline->zsa.dynamic_depth_bias = true;
-            if (pdev->options16.DynamicDepthBiasSupported) {
-               *flags |= D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS;
-            } else {
-               ret = dzn_graphics_pipeline_prepare_for_variants(device, pipeline);
-               if (ret)
-                  goto out;
+            if (pCreateInfo->pRasterizationState &&
+                pCreateInfo->pRasterizationState->depthBiasEnable) {
+               pipeline->zsa.dynamic_depth_bias = true;
+               if (pdev->options16.DynamicDepthBiasSupported) {
+                  *flags |= D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS;
+               } else {
+                  ret = dzn_graphics_pipeline_prepare_for_variants(device, pipeline);
+                  if (ret)
+                     goto out;
+               }
             }
             break;
          case VK_DYNAMIC_STATE_LINE_WIDTH:

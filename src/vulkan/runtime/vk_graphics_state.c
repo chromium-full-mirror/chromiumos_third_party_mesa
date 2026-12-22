@@ -1642,7 +1642,7 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
        */
       if (state->rp != NULL &&
           !vk_render_pass_state_has_attachment_info(state->rp) &&
-          !vk_render_pass_state_has_attachment_info(&rp))
+          vk_render_pass_state_has_attachment_info(&rp))
          state->rp = NULL;
    }
 
@@ -2417,7 +2417,7 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
    /* rasterization_order_access is not dynamic state, so propagate it
     * unconditionally when copying (e.g., secondary command buffer execution).
     */
-   dst->rasterization_order_access |= src->rasterization_order_access;
+   dst->rasterization_order_access = src->rasterization_order_access;
 
 #undef IS_SET_IN_SRC
 #undef MARK_DIRTY
