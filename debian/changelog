@@ -1,9 +1,9 @@
-mesa (26.3.3-1) UNRELEASED; urgency=medium
+mesa (26.3.3-1) unstable; urgency=medium
 
   * New upstream release.
   * patches: Drop upstreamed patch.
 
- -- Timo Aaltonen <tjaalton@debian.org>  Tue, 22 Dec 2026 20:56:00 +0200
+ -- Timo Aaltonen <tjaalton@debian.org>  Tue, 22 Dec 2026 21:08:40 +0200
 
 mesa (26.3.2-2) unstable; urgency=medium
 
